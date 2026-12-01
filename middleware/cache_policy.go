@@ -51,6 +51,7 @@ func (b DefaultCacheKeyBuilder) Build(ctx context.Context, meta core.QueryMeta) 
 		"totalLimit":     meta.TotalLimit,
 		"needPagination": meta.NeedPagination,
 		"isCursorQuery":  meta.IsCursorQuery,
+		"isPageQuery":    meta.IsPageQuery,
 		"isPITQuery":     meta.IsPITQuery,
 		"cursorFields":   append([]string(nil), meta.CursorFields...),
 		"cursorValues":   append([]any(nil), meta.CursorValues...),

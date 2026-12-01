@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,4 +132,94 @@ func TestAggregateDefaultCacheKeyBuilderNoRedundantPaginationKeys(t *testing.T) 
 	if fromBuilder != expected {
 		t.Fatal("cache key still depends on redundant pagination.start/limit")
 	}
+}
+
+func TestAggregateCacheMiddlewareSingleflightIsolationAndGuards(t *testing.T) {
+	t.Parallel()
+
+	cache := newSyncMockCache()
+	data := core.NewDBProxyWithAdapters(core.NewMongoAdapter(&mongo.Collection{}))
+	b := queryagg.NewMongoBuilder[aggregateCacheRow](data)
+	b.Count("total")
+
+	t.Run("first caller cancel does not abort second waiter and results are isolated", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mw := AggregateCacheMiddleware[aggregateCacheRow](cache, time.Minute, func(context.Context, queryagg.Querier[aggregateCacheRow]) string {
+			return "agg-sf"
+		})
+		next := func(ctx context.Context) (*queryagg.Result[aggregateCacheRow], error) {
+			close(started)
+			select {
+			case <-release:
+				return &queryagg.Result[aggregateCacheRow]{Rows: []*aggregateCacheRow{{Total: 9}}, Total: 1}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err := mw(ctx1, b, next)
+			err1Ch <- err
+		}()
+		<-started
+
+		results := make(chan *queryagg.Result[aggregateCacheRow], 2)
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res, err := mw(context.Background(), b, next)
+				if err != nil {
+					t.Errorf("waiter unexpected error: %v", err)
+					return
+				}
+				results <- res
+			}()
+		}
+
+		time.Sleep(20 * time.Millisecond)
+		cancel1()
+		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected caller 1 context.Canceled, got %v", err)
+		}
+
+		close(release)
+		wg.Wait()
+		close(results)
+
+		r1 := <-results
+		r2 := <-results
+		r1.Rows[0].Total = 999
+		if r2.Rows[0].Total != 9 {
+			t.Fatalf("mutating waiter 1 result corrupted waiter 2 result: %d", r2.Rows[0].Total)
+		}
+	})
+
+	t.Run("empty key and non-positive ttl bypass cache", func(t *testing.T) {
+		calls := 0
+		mwZero := AggregateCacheMiddleware[aggregateCacheRow](cache, 0, func(context.Context, queryagg.Querier[aggregateCacheRow]) string {
+			return "agg-zero"
+		})
+		mwEmpty := AggregateCacheMiddleware[aggregateCacheRow](cache, time.Minute, func(context.Context, queryagg.Querier[aggregateCacheRow]) string {
+			return ""
+		})
+		for _, mw := range []queryagg.Middleware[aggregateCacheRow]{mwZero, mwEmpty} {
+			for range 2 {
+				_, err := mw(context.Background(), b, func(context.Context) (*queryagg.Result[aggregateCacheRow], error) {
+					calls++
+					return &queryagg.Result[aggregateCacheRow]{Total: 1}, nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if calls != 4 {
+			t.Fatalf("expected 4 uncached calls, got %d", calls)
+		}
+	})
 }

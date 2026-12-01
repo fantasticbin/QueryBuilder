@@ -5,7 +5,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
+
+// encodedBSONTimestamp 保存 bson.Timestamp 的两段无符号整型，保证缓存往返无损
+type encodedBSONTimestamp struct {
+	T uint32 `json:"t"`
+	I uint32 `json:"i"`
+}
+
+// encodedBSONBinary 保存 bson.Binary 的子类型与原始字节（如 UUID）
+type encodedBSONBinary struct {
+	Subtype byte   `json:"s"`
+	Data    []byte `json:"d"`
+}
 
 // typedCursorValues 在缓存中保存游标值，并保留原始数值类型
 // 标准 encoding/json 会把 []any 中的数字解成 float64，续查时类型不稳定
@@ -120,6 +134,18 @@ func encodeCursorValue(value any) encodedCursorValue {
 		return mustEncodeCursorValue("time", typed.UTC().Format(time.RFC3339Nano))
 	case []byte:
 		return mustEncodeCursorValue("bytes", typed)
+	case bson.ObjectID:
+		return mustEncodeCursorValue("bson.object_id", typed.Hex())
+	case bson.DateTime:
+		return mustEncodeCursorValue("bson.datetime", int64(typed))
+	case bson.Decimal128:
+		return mustEncodeCursorValue("bson.decimal128", typed.String())
+	case bson.Timestamp:
+		return mustEncodeCursorValue("bson.timestamp", encodedBSONTimestamp{T: typed.T, I: typed.I})
+	case bson.Binary:
+		return mustEncodeCursorValue("bson.binary", encodedBSONBinary{Subtype: typed.Subtype, Data: typed.Data})
+	case bson.Symbol:
+		return mustEncodeCursorValue("bson.symbol", string(typed))
 	default:
 		raw, err := json.Marshal(typed)
 		if err != nil {
@@ -207,6 +233,42 @@ func decodeCursorValue(encoded encodedCursorValue) (any, error) {
 	case "bytes":
 		var value []byte
 		return value, json.Unmarshal(encoded.Value, &value)
+	case "bson.object_id":
+		var hexStr string
+		if err := json.Unmarshal(encoded.Value, &hexStr); err != nil {
+			return nil, err
+		}
+		return bson.ObjectIDFromHex(hexStr)
+	case "bson.datetime":
+		var millis int64
+		if err := json.Unmarshal(encoded.Value, &millis); err != nil {
+			return nil, err
+		}
+		return bson.DateTime(millis), nil
+	case "bson.decimal128":
+		var decimalStr string
+		if err := json.Unmarshal(encoded.Value, &decimalStr); err != nil {
+			return nil, err
+		}
+		return bson.ParseDecimal128(decimalStr)
+	case "bson.timestamp":
+		var ts encodedBSONTimestamp
+		if err := json.Unmarshal(encoded.Value, &ts); err != nil {
+			return nil, err
+		}
+		return bson.Timestamp{T: ts.T, I: ts.I}, nil
+	case "bson.binary":
+		var bin encodedBSONBinary
+		if err := json.Unmarshal(encoded.Value, &bin); err != nil {
+			return nil, err
+		}
+		return bson.Binary{Subtype: bin.Subtype, Data: bin.Data}, nil
+	case "bson.symbol":
+		var sym string
+		if err := json.Unmarshal(encoded.Value, &sym); err != nil {
+			return nil, err
+		}
+		return bson.Symbol(sym), nil
 	case "json":
 		var value any
 		decoder := json.NewDecoder(bytes.NewReader(encoded.Value))

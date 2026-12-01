@@ -8,7 +8,6 @@ import (
 
 	builder "github.com/fantasticbin/QueryBuilder/v2"
 	"github.com/fantasticbin/QueryBuilder/v2/core"
-	"golang.org/x/sync/singleflight"
 )
 
 // ErrCacheDeleteUnsupported 表示当前 CacheProvider 未实现删除
@@ -132,38 +131,88 @@ func CacheMiddlewareWithKeyBuilder[R any](cache CacheProvider, ttl time.Duration
 //
 //	builder.Middleware[R] - 可直接通过 Use 方法添加到构建器的中间件
 func CacheMiddleware[R any](cache CacheProvider, ttl time.Duration, keyFn func(ctx context.Context, b builder.Querier[R]) string) builder.Middleware[R] {
-	group := new(singleflight.Group)
+	group := newCacheFlightGroup[core.Result[R]]()
 	return func(ctx context.Context, b builder.Querier[R], next func(context.Context) (core.Result[R], error)) (core.Result[R], error) {
-		if cache == nil || keyFn == nil || b.GetQueryMeta().IsPITQuery {
+		if cache == nil || keyFn == nil || ttl <= 0 || b.GetQueryMeta().IsPITQuery {
 			return next(ctx)
 		}
 
 		key := keyFn(ctx, b)
-		value, err, _ := group.Do(key, func() (any, error) {
+		if key == "" {
+			return next(ctx)
+		}
+		value, raw, err, shared := group.do(ctx, key, func(flightCtx context.Context) (core.Result[R], []byte, error) {
 			// 尝试从缓存获取
-			if data, hit, lookupErr := cacheLookup(ctx, cache, key); lookupErr == nil && hit {
+			if data, hit, lookupErr := cacheLookup(flightCtx, cache, key); lookupErr == nil && hit {
 				var result cacheResult[R]
 				if err := json.Unmarshal(data, &result); err == nil {
-					return result.toResult(), nil
+					return result.toResult(), data, nil
 				}
 			}
 
 			// 缓存未命中，执行实际查询
-			result, err := next(ctx)
-			if err != nil {
-				return result, err
+			result, err := next(flightCtx)
+			if err != nil || result == nil {
+				return result, nil, err
 			}
 
 			// 将查询结果写入缓存
 			cacheValue := cacheResultFromResult(result)
 			if data, marshalErr := json.Marshal(cacheValue); marshalErr == nil {
-				_ = cacheStore(ctx, cache, key, data, ttl)
+				_ = cacheStore(flightCtx, cache, key, data, ttl)
+				return result, data, nil
 			}
-			return result, nil
+			return result, nil, nil
 		})
-		if value == nil {
-			return nil, err
+		if err != nil || value == nil {
+			return value, err
 		}
-		return value.(core.Result[R]), err
+		// 并发共享结果时为等待者返回独立副本，避免多调用方修改同一份指针/切片导致数据竞争；
+		// 序列化失败（len(raw)==0）时也做防御性克隆，保证与领跑者内存隔离
+		if shared || len(raw) == 0 {
+			if len(raw) > 0 {
+				var copyResult cacheResult[R]
+				if unmarshalErr := json.Unmarshal(raw, &copyResult); unmarshalErr == nil {
+					return copyResult.toResult(), nil
+				}
+			}
+			return cloneQueryResult(value), nil
+		}
+		return value, nil
+	}
+}
+
+// cloneQueryResult 在无法从缓存字节反序列化副本时，为结果容器和条目切片创建独立副本
+func cloneQueryResult[R any](result core.Result[R]) core.Result[R] {
+	if result == nil {
+		return nil
+	}
+	srcItems := result.GetItems()
+	var items []*R
+	if srcItems != nil {
+		items = make([]*R, len(srcItems))
+		for i, item := range srcItems {
+			if item != nil {
+				copied := *item
+				items[i] = &copied
+			}
+		}
+	}
+	if result.GetResultKind() == core.ResultKindList {
+		return &core.ListResult[R]{
+			Items: items,
+			Total: result.GetTotal(),
+		}
+	}
+	var nextCursor []any
+	if srcCursor := result.GetNextCursorValues(); srcCursor != nil {
+		nextCursor = make([]any, len(srcCursor))
+		copy(nextCursor, srcCursor)
+	}
+	return &core.CursorPageResult[R]{
+		Items:            items,
+		Total:            result.GetTotal(),
+		HasMore:          result.GetHasMore(),
+		NextCursorValues: nextCursor,
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	queryagg "github.com/fantasticbin/QueryBuilder/v2/agg"
-	"golang.org/x/sync/singleflight"
 )
 
 // AggregateCacheKeyBuilder 定义聚合缓存键构建接口
@@ -75,41 +74,78 @@ func AggregateCacheMiddleware[A any](
 	ttl time.Duration,
 	key func(context.Context, queryagg.Querier[A]) string,
 ) queryagg.Middleware[A] {
-	group := new(singleflight.Group)
+	group := newCacheFlightGroup[*queryagg.Result[A]]()
 	return func(
 		ctx context.Context,
 		querier queryagg.Querier[A],
 		next queryagg.Handler[A],
 	) (*queryagg.Result[A], error) {
-		if cache == nil || key == nil {
+		if cache == nil || key == nil || ttl <= 0 {
 			return next(ctx)
 		}
 
 		cacheKey := key(ctx, querier)
-		value, err, _ := group.Do(cacheKey, func() (any, error) {
-			if data, hit, lookupErr := cacheLookup(ctx, cache, cacheKey); lookupErr == nil && hit {
+		if cacheKey == "" {
+			return next(ctx)
+		}
+		value, raw, err, shared := group.do(ctx, cacheKey, func(flightCtx context.Context) (*queryagg.Result[A], []byte, error) {
+			if data, hit, lookupErr := cacheLookup(flightCtx, cache, cacheKey); lookupErr == nil && hit {
 				var cached aggregateCacheResult[A]
 				if err := json.Unmarshal(data, &cached); err == nil {
 					if cached.Rows == nil {
 						cached.Rows = make([]*A, 0)
 					}
-					return &queryagg.Result[A]{Rows: cached.Rows, Total: cached.Total}, nil
+					return &queryagg.Result[A]{Rows: cached.Rows, Total: cached.Total}, data, nil
 				}
 			}
 
-			result, err := next(ctx)
+			result, err := next(flightCtx)
 			if err != nil || result == nil {
-				return result, err
+				return result, nil, err
 			}
 			encoded, marshalErr := json.Marshal(aggregateCacheResult[A]{Rows: result.Rows, Total: result.Total})
 			if marshalErr == nil {
-				_ = cacheStore(ctx, cache, cacheKey, encoded, ttl)
+				_ = cacheStore(flightCtx, cache, cacheKey, encoded, ttl)
+				return result, encoded, nil
 			}
-			return result, nil
+			return result, nil, nil
 		})
-		if value == nil {
-			return nil, err
+		if err != nil || value == nil {
+			return value, err
 		}
-		return value.(*queryagg.Result[A]), err
+		if shared || len(raw) == 0 {
+			if len(raw) > 0 {
+				var copyResult aggregateCacheResult[A]
+				if unmarshalErr := json.Unmarshal(raw, &copyResult); unmarshalErr == nil {
+					if copyResult.Rows == nil {
+						copyResult.Rows = make([]*A, 0)
+					}
+					return &queryagg.Result[A]{Rows: copyResult.Rows, Total: copyResult.Total}, nil
+				}
+			}
+			return cloneAggregateResult(value), nil
+		}
+		return value, nil
+	}
+}
+
+// cloneAggregateResult 为聚合查询结果创建独立副本，避免并发等待者共享可变切片或行指针
+func cloneAggregateResult[A any](result *queryagg.Result[A]) *queryagg.Result[A] {
+	if result == nil {
+		return nil
+	}
+	var rows []*A
+	if result.Rows != nil {
+		rows = make([]*A, len(result.Rows))
+		for i, row := range result.Rows {
+			if row != nil {
+				copied := *row
+				rows[i] = &copied
+			}
+		}
+	}
+	return &queryagg.Result[A]{
+		Rows:  rows,
+		Total: result.Total,
 	}
 }

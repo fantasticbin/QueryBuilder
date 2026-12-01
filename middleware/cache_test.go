@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -457,5 +458,226 @@ func TestDeleteCache(t *testing.T) {
 	}
 	if err := DeleteCache(context.Background(), newMockCache(), "k"); !errors.Is(err, ErrCacheDeleteUnsupported) {
 		t.Fatalf("expected unsupported delete, got %v", err)
+	}
+}
+
+type syncMockCache struct {
+	mu    sync.Mutex
+	store map[string][]byte
+}
+
+func newSyncMockCache() *syncMockCache { return &syncMockCache{store: map[string][]byte{}} }
+func (m *syncMockCache) Get(_ context.Context, key string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.store[key]
+	return v, ok
+}
+func (m *syncMockCache) Set(_ context.Context, key string, value []byte, _ time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.store[key] = value
+}
+
+func TestDefaultCacheKeyBuilderIsolatesQueryCursorAndQueryPage(t *testing.T) {
+	ctx := context.Background()
+	kb := DefaultCacheKeyBuilder{Prefix: "users"}
+
+	cursorMeta := baseMeta()
+	cursorMeta.IsCursorQuery = true
+	cursorMeta.IsPageQuery = false
+	cursorMeta.CursorFields = []string{"id"}
+
+	pageMeta := cursorMeta
+	pageMeta.IsPageQuery = true
+
+	if kb.Build(ctx, cursorMeta) == kb.Build(ctx, pageMeta) {
+		t.Fatal("QueryCursor and QueryPage must produce distinct cache keys to prevent HasMore poisoning")
+	}
+}
+
+func TestCacheMiddlewareSingleflightContextCancellationIsolation(t *testing.T) {
+	cache := newSyncMockCache()
+	mq := &mockQuerier[testUser]{meta: baseMeta()}
+
+	t.Run("first caller cancel does not abort second waiter", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		mw := CacheMiddleware[testUser](cache, time.Minute, func(context.Context, builder.Querier[testUser]) string {
+			return "ctx-isolation"
+		})
+		next := func(ctx context.Context) (core.Result[testUser], error) {
+			close(started)
+			select {
+			case <-release:
+				return &core.ListResult[testUser]{Items: []*testUser{{ID: 7, Name: "ok"}}, Total: 1}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err := mw(ctx1, mq, next)
+			err1Ch <- err
+		}()
+		<-started
+
+		res2Ch := make(chan core.Result[testUser], 1)
+		err2Ch := make(chan error, 1)
+		go func() {
+			res, err := mw(context.Background(), mq, next)
+			res2Ch <- res
+			err2Ch <- err
+		}()
+
+		// 等第二个等待者挂载到同一 flight 后取消第一个调用方
+		time.Sleep(20 * time.Millisecond)
+		cancel1()
+		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected caller 1 context.Canceled, got %v", err)
+		}
+
+		close(release)
+		if err := <-err2Ch; err != nil {
+			t.Fatalf("caller 2 must not fail when caller 1 cancels: %v", err)
+		}
+		res2 := <-res2Ch
+		if res2 == nil || len(res2.GetItems()) != 1 || res2.GetItems()[0].ID != 7 {
+			t.Fatalf("unexpected caller 2 result: %+v", res2)
+		}
+	})
+
+	t.Run("canceling all waiters cancels underlying query context", func(t *testing.T) {
+		started := make(chan struct{})
+		flightCanceled := make(chan struct{})
+		mw := CacheMiddleware[testUser](cache, time.Minute, func(context.Context, builder.Querier[testUser]) string {
+			return "all-cancel"
+		})
+		next := func(ctx context.Context) (core.Result[testUser], error) {
+			close(started)
+			<-ctx.Done()
+			close(flightCanceled)
+			return nil, ctx.Err()
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := mw(ctx, mq, next)
+			errCh <- err
+		}()
+		<-started
+		cancel()
+
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		select {
+		case <-flightCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("expected underlying flight context to cancel when all waiters cancel")
+		}
+	})
+}
+
+func TestCacheMiddlewareSingleflightReturnsIsolatedResultCopies(t *testing.T) {
+	cache := newSyncMockCache()
+	mq := &mockQuerier[testUser]{meta: baseMeta()}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	mw := CacheMiddleware[testUser](cache, time.Minute, func(context.Context, builder.Querier[testUser]) string {
+		return "isolated-copy"
+	})
+	next := func(context.Context) (core.Result[testUser], error) {
+		close(started)
+		<-release
+		return &core.ListResult[testUser]{
+			Items: []*testUser{{ID: 1, Name: "Alice"}},
+			Total: 1,
+		}, nil
+	}
+
+	results := make(chan core.Result[testUser], 2)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := mw(context.Background(), mq, next)
+			if err != nil {
+				t.Errorf("unexpected error: %v", err)
+				return
+			}
+			results <- res
+		}()
+	}
+	<-started
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(results)
+
+	r1 := <-results
+	r2 := <-results
+	r1.GetItems()[0].Name = "Mutated"
+	if r2.GetItems()[0].Name != "Alice" {
+		t.Fatalf("mutating caller 1 result corrupted caller 2 result: %q", r2.GetItems()[0].Name)
+	}
+}
+
+func TestCacheMiddlewareSkipsEmptyKeyNonPositiveTTLAndNilResult(t *testing.T) {
+	cache := newSyncMockCache()
+	mq := &mockQuerier[testUser]{meta: baseMeta()}
+
+	// ttl <= 0 透传且不写缓存
+	mwZeroTTL := CacheMiddleware[testUser](cache, 0, func(context.Context, builder.Querier[testUser]) string {
+		return "zero-ttl"
+	})
+	calls := 0
+	for range 2 {
+		_, err := mwZeroTTL(context.Background(), mq, func(context.Context) (core.Result[testUser], error) {
+			calls++
+			return &core.ListResult[testUser]{Total: 1}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("ttl<=0 should bypass cache, got calls=%d", calls)
+	}
+
+	// 空 key 透传且不写缓存
+	mwEmptyKey := CacheMiddleware[testUser](cache, time.Minute, func(context.Context, builder.Querier[testUser]) string {
+		return ""
+	})
+	calls = 0
+	for range 2 {
+		_, err := mwEmptyKey(context.Background(), mq, func(context.Context) (core.Result[testUser], error) {
+			calls++
+			return &core.ListResult[testUser]{Total: 1}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("empty key should bypass cache, got calls=%d", calls)
+	}
+
+	// nil result 不写缓存
+	mwNil := CacheMiddleware[testUser](cache, time.Minute, func(context.Context, builder.Querier[testUser]) string {
+		return "nil-res"
+	})
+	res, err := mwNil(context.Background(), mq, func(context.Context) (core.Result[testUser], error) {
+		return nil, nil
+	})
+	if err != nil || res != nil {
+		t.Fatalf("expected nil result without error, got res=%v err=%v", res, err)
+	}
+	if _, hit := cache.Get(context.Background(), "nil-res"); hit {
+		t.Fatal("nil result must not be written into cache")
 	}
 }
