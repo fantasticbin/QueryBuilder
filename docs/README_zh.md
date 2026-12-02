@@ -150,8 +150,9 @@ b := builder.NewBuilder[MyEntity](MyDataSource, data)
 ```
 
 - 已注册的数据源，`NewBuilder` 返回自定义构建器；**未注册**的源返回的 `Querier` 在 `Query*` / `Explain` 时返回 `ErrDataSourceInvalid`（不再 panic）。
+- 注册表按 `(DataSource, 实体类型 R)` 组合键索引，同一自定义数据源可为多个实体类型独立注册工厂而不互相覆盖。
 - 内置数据源（`Gorm` / `MongoDB` / `ElasticSearch`）不可覆盖——`RegisterBuilder` 会 panic 保护。
-- `factory` 传 `nil` 可删除已注册工厂，便于测试复位。
+- `factory` 传 `nil` 仅删除 `(DataSource, R)` 对应的已注册工厂，便于测试复位。
 - 搭配 `QueryCursor` + `CacheMiddleware` 使用的自定义 `Querier` 应实现 `CursorValueOverlayer`，让每批游标注入 `GetQueryMeta`（见缓存章节）。
 
 ### 2. 使用 List 与选项模式
@@ -470,7 +471,7 @@ b.Use(middleware.CacheMiddleware[User](cache, 5*time.Minute, func(ctx context.Co
 result, err := b.QueryList(ctx)
 ```
 
-`CacheMiddleware` 与 `AggregateCacheMiddleware` 在 `cache` 为 nil 或 key 函数为 nil 时直接透传，不执行缓存逻辑；相同 key 的并发未命中由 `singleflight` 合并为一次查询。如需删除缓存条目，可调用 `middleware.DeleteCache`：后端可实现带错误返回的 `CacheBackend`（`Lookup` / `Store` / `Delete`），或单独实现 `Delete(ctx, key) error` 方法；两者均未实现时返回 `ErrCacheDeleteUnsupported`。
+`CacheMiddleware` 与 `AggregateCacheMiddleware` 在 `cache` 为 nil、key 函数为 nil 或返回 `""`，以及 `ttl <= 0` 时直接透传，不执行缓存逻辑；`result == nil` 不会写入缓存。相同 key 的并发未命中由支持 context 隔离的 `cacheFlightGroup` 合并为一次查询：单个调用方取消/超时不会级联中断同 key 的其他等待者，全部等待者取消时自动取消底层查询避免泄漏，且并发共享者会拿到独立结果副本避免可变指针竞争。如需删除缓存条目，可调用 `middleware.DeleteCache`：后端可实现带错误返回的 `CacheBackend`（`Lookup` / `Store` / `Delete`），或单独实现 `Delete(ctx, key) error` 方法；两者均未实现时返回 `ErrCacheDeleteUnsupported`。
 
 ### 缓存键生成策略
 
@@ -494,7 +495,7 @@ type CacheKeyBuilder interface {
 | `prefix` | `DefaultCacheKeyBuilder.Prefix` | 业务资源名（如 "users"、"orders"），隔离不同查询场景 |
 | `datasource` | `QueryMeta.DataSource` | 数据源类型（Gorm/MongoDB/ElasticSearch） |
 | `fields` | `QueryMeta.Fields` | 查询字段投影 |
-| `pagination` | `QueryMeta` | 包含 start、limit、needTotal、totalLimit、needPagination、isCursorQuery、isPITQuery、cursorFields、cursorValues |
+| `pagination` | `QueryMeta` | 包含 start、limit、needTotal、totalLimit、needPagination、isCursorQuery、isPageQuery、isPITQuery、cursorFields、cursorValues |
 | `filter` | `DefaultCacheKeyBuilder.Hints` | 业务过滤条件（map/struct/切片/标量） |
 | `sort` | `DefaultCacheKeyBuilder.Hints` | 业务排序条件 |
 | `extra` | `DefaultCacheKeyBuilder.Hints` | 扩展维度（如 tenant_id 等多租户隔离字段） |
@@ -620,12 +621,12 @@ b.Use(middleware.CacheMiddlewareWithKeyBuilder[User](cache, 5*time.Minute, MyCac
 #### 设计说明
 
 - **稳定性**：相同查询条件始终生成相同的缓存键（`encoding/json` 对 map key 按字典序排序）。
-- **隔离性**：不同的 prefix / filter / sort / pagination / extra 值会生成不同的缓存键。pagination 包含 `cursorValues`，因此 `QueryPage` 的不同页和 `QueryCursor` 的不同批次不会共用同一个 key。
+- **隔离性**：不同的 prefix / filter / sort / pagination / extra 值会生成不同的缓存键。pagination 包含 `isPageQuery` 和 `cursorValues`，因此 `QueryPage` 的不同页与 `QueryCursor` 的不同批次均互不冲突，不会串读 `HasMore`。
 - **防御性**：对不可 JSON 序列化的值（如函数、channel）自动降级为字符串表示，避免 key 空串碰撞。
 - **兜底机制**：JSON 序列化失败时使用 `fmt.Sprintf` 格式化，确保 key 不为空。
 - **空结果缓存**：查询结果为空时仍会写入缓存，防止缓存穿透。
 - **Clone 安全**：每个 Clone 实例使用各自的 `DefaultCacheKeyBuilder`（携带独立的 `Hints`），确保无共享可变状态。
-- **类型化游标**：缓存中的 `NextCursorValues` 会保留原始 Go 类型（`int64`、`uint32`、`time.Time` 等）。旧版无类型 JSON 数字在值为整数时还原为 `int64`。
+- **类型化游标**：缓存中的 `NextCursorValues` 会保留原始 Go 类型及 MongoDB BSON 类型（`int64`、`uint32`、`time.Time`、`bson.ObjectID`、`bson.DateTime`、`bson.Decimal128`、`bson.Timestamp`、`bson.Binary`、`bson.Symbol` 等）。旧版无类型 JSON 数字在值为整数时还原为 `int64`。
 - **自定义 Querier**：`QueryCursor` 的每个批次按游标值独立缓存。自定义 `Querier` 需实现 `CursorValueOverlayer` 接口（`OverlayCursorValues`），让每批游标注入 `GetQueryMeta`；否则所有批次共用初始游标、缓存键无法按页隔离（静默降级）。
 
 > **注意：** `CacheMiddleware` / `CacheMiddlewareWithKeyBuilder` 会自动旁路 `ElasticSearchBuilder.QueryPageWithPIT`。PIT 页依赖持续演进的 `pit_id` 和 `cursor_values`，因此内置缓存中间件会跳过缓存读写，直接调用下一层查询处理器。其他中间件（包括 `ObservabilityMiddleware`）仍会在 PIT 查询中执行。`QueryCursor` 的每一批会按 `CursorPageResult` 缓存，命中后可以恢复 `NextCursorValues` 并继续迭代。
@@ -719,7 +720,7 @@ func (s otelQuerySpan) EndQuery(ctx context.Context, event middleware.QueryEvent
 - 配置 `SignalOrder` 可调整查询完成后的信号分发顺序。默认仍为 `trace -> metrics -> logger`；漏配的已知信号会按默认顺序追加，重复或未知值会被忽略。
 - 当 `Logger`、`Metrics` 和 `Tracer` 都为 nil 时，中间件会跳过可观测处理，直接调用下一层处理器。
 - 观测适配器是 best-effort 的：`Logger`、`Metrics`、`Tracer`、`AttributeProvider`、`OperationNameBuilder` 或 `ErrorClassifier` 自身 panic 时会被隔离，不会中断查询。
-- 默认 operation 名称为 `querybuilder.<DataSource>.list`、`querybuilder.<DataSource>.cursor`；ES PIT + `search_after` 场景为 `querybuilder.ElasticSearch.pit_cursor`。
+- 默认 operation 名称为 `querybuilder.<DataSource>.list`、`querybuilder.<DataSource>.cursor`、`querybuilder.<DataSource>.cursor_page`（`QueryPage`）；ES PIT + `search_after` 场景为 `querybuilder.ElasticSearch.pit_cursor`。
 - `QueryCursor` 每次批量拉取会产生一个 `ResultKindCursorPage` 事件（批次携带 `NextCursorValues`，供缓存命中后续查）；`QueryPage` 和 `QueryPageWithPIT` 每次返回一页产生一个事件。
 - 在中间件管道启动前发生的校验/配置错误不会由该中间件发出事件。如需覆盖完整 API 入口，请在业务服务边界额外记录这些调用点错误。
 - `DefaultErrorClassifier` 会为 context 取消和超时返回稳定分类：`context_canceled`、`context_deadline_exceeded`。
@@ -787,7 +788,8 @@ func getMetaFromCtx(ctx context.Context) (core.QueryMeta, bool) {
 | `TotalLimit` | `uint32` | 总数统计上限，`0` 表示精确统计 |
 | `NeedPagination` | `bool` | 是否需要分页 |
 | `Fields` | `[]string` | 指定字段列表 |
-| `IsCursorQuery` | `bool` | 是否为游标查询模式 |
+| `IsCursorQuery` | `bool` | 是否为游标查询模式（`QueryCursor` / `QueryPage` / `QueryPageWithPIT`） |
+| `IsPageQuery` | `bool` | 是否为单批次游标分页模式（`QueryPage` / `QueryPageWithPIT`） |
 | `IsPITQuery` | `bool` | 是否为 Elasticsearch PIT + `search_after` 查询模式 |
 | `CursorFields` | `[]string` | 游标分页排序字段列表 |
 | `CursorValues` | `[]any` | 调用方传入的游标初始值，用于断点续查/App 分页场景 |
@@ -1242,8 +1244,11 @@ b.SetCursorField("created_at", "_id")
 b.SetLimit(20)
 
 page, err := b.QueryPage(ctx)
-// 首页打开 PIT，同一 Builder 在 HasMore=true 时复用；HasMore=false 或出错时关闭
+// 首页打开 PIT，同一 Builder 在 HasMore=true 时复用；
+// HasMore=false、查询出错、SetESIndex 切换索引，或提前终止时通过 defer b.Close() 关闭
 ```
+
+`ElasticSearchBuilder` 实现了 `io.Closer`：在同一构建器上连续调用 `QueryPage` 时建议配合 `defer b.Close()`，防止提前停止翻页导致 PIT 悬空到 `keep_alive` 超时。通过 `List.QueryPage` 调用时，一次性构建器的内部 PIT 会在方法返回前自动关闭，不会产生句柄泄漏。
 
 未设置 `SetCursorValue` 时，`QueryPage` 与 GORM / MongoDB 一样，可以把 `SetStart` 当作单字段数值游标。
 
@@ -1459,13 +1464,15 @@ func summarize(ctx context.Context, db *gorm.DB) error {
 
 > **与列表/游标查询的 API 对称性：** 聚合构建器刻意暴露与列表、游标构建器**完全一致**的分页 API —— `SetStart` / `SetLimit` / `SetNeedTotal` / `SetTotalLimit`，且 `Result.Total` 与 `core.ListResult.Total` 对齐。这样同一套带偏移与总数页脚的翻页 UI 组件可以无缝驱动列表视图和聚合视图，无需分支判断。`needTotal` 默认 `true`，与列表查询默认值一致；聚合的缓存/可观测中间件也按相同的分页维度（`start`、`limit`、`needTotal`、`totalLimit`）生成缓存键与指标，从而保证两类查询在缓存与监控上表现一致。
 
-> ⚠️ **Elasticsearch 全量扫描风险：** 分组查询在 `needTotal=true` 且未设 `totalLimit` 时，或排序无法由 composite 源顺序表达（按指标 / 非前缀分组排序）时，必须扫描全部 composite 页。HAVING 在每页通过服务端 `bucket_selector` 提前过滤；按指标排序时仍需在客户端物化剩余 bucket。高基数分组建议优先 `SetNeedTotal(false)` 跳过总数，或用 `SetTotalLimit(n)` 封顶总数统计。`Explain` 的 `client_post_processing` 会标注 `full_scan`，并列出 `total` / `orders` 等触发原因。
+> ⚠️ **Elasticsearch 全量扫描风险：** 分组查询在 `needTotal=true` 且未设 `totalLimit` 时，或排序无法由 composite 源顺序表达（按指标 / 非前缀分组排序）时，必须扫描全部 composite 页。常规数值指标的 HAVING 在每页通过服务端 `bucket_selector` 提前过滤（`SumDistinct` / `scripted_metric` 因 ES `buckets_path` 不支持而自动回退为客户端过滤），且整页桶被过滤空时仍会按 `after_key` 继续翻页；按指标排序时仍需在客户端物化剩余 bucket。高基数分组建议优先 `SetNeedTotal(false)` 跳过总数，或用 `SetTotalLimit(n)` 封顶总数统计。`Explain` 的 `client_post_processing` 会标注 `full_scan`，并列出 `total` / `orders` 等触发原因。
 
 需要按时间字段截断后再分组时，可以使用 `GroupByDate` 或 `GroupByDateWithTimeZone`：
 
 ```go
 query.GroupByDateWithTimeZone("created_at", "created_day", agg.TimeIntervalDay, "Asia/Shanghai")
 ```
+
+所有后端上的时间桶均解码为 `time.Time`。MySQL 时区转换使用 `CONVERT_TZ(field, '+00:00', tz)`，默认按 UTC 存储解释；使用 `Asia/Shanghai` 等命名时区需确保 MySQL 已加载时区表（`mysql_tzinfo_to_sql`），否则请使用 `+08:00` 这类固定偏移。周桶遵循 ISO 8601（周一为一周起始，年初/年末周所属年份可能与日历年不同）。
 
 #### 切换数据源
 
@@ -1535,9 +1542,9 @@ query.GroupBy("region", "region").
 statement, err := query.Explain(ctx)
 ```
 
-对于去重计数和去重求和，GORM 会生成 `COUNT(DISTINCT field)` 或 `SUM(DISTINCT field)`，MongoDB 使用精确的两阶段 `$group` 分支。Elasticsearch 的去重计数使用近似的 `cardinality`，去重求和使用 `scripted_metric`；高基数字段会把去重值保存在聚合状态里，因此建议只用于取值范围受控的数值字段。
+对于去重计数和去重求和，GORM 会生成 `COUNT(DISTINCT field)` 或 `SUM(DISTINCT field)`，MongoDB 使用单阶段 `$addToSet` 配合 `$project` 去空（不再使用 `$facet`）。Elasticsearch 的去重计数使用近似的 `cardinality`，去重求和使用 `scripted_metric`（同时兼容单值与多值数值字段）；高基数字段会把去重值保存在聚合状态里，因此建议只用于取值范围受控的数值字段。
 
-`Explain` 输出还会包含一份紧凑的 `PlanFlags` 位掩码，用于标记是否使用时间桶、条件/去重指标、MongoDB facet、Elasticsearch scripted metric，以及 Elasticsearch 是否需要客户端后处理。同一份摘要可以通过 `Meta().Plan` 读取，单项判断使用 `Plan.Has(flag)`；`AggregateObservabilityMiddleware` 仍会记录展开后的聚合查询属性，其中分组、指标、HAVING、排序数量会从 spec 推导。
+`Explain` 输出还会包含一份紧凑的 `PlanFlags` 位掩码，用于标记是否使用时间桶、条件/去重指标、MongoDB `$addToSet` 去重、Elasticsearch scripted metric，以及 Elasticsearch 是否需要客户端后处理。同一份摘要可以通过 `Meta().Plan` 读取，单项判断使用 `Plan.Has(flag)`；`AggregateObservabilityMiddleware` 仍会记录展开后的聚合查询属性，其中分组、指标、HAVING、排序数量会从 spec 推导。
 
 #### 使用限制
 
@@ -1549,6 +1556,9 @@ statement, err := query.Explain(ctx)
   - GORM：没有匹配行或值全部为 `NULL` 时 `SUM` 返回 `nil`（SQL `NULL`）；分组内有行但都不满足条件时 `SumIf` 返回 `0`；去重求和没有值时返回 `nil`
   - MongoDB：没有 `Groups` 且没有匹配文档时，指标为 `nil`；其他情况下，若分组内的值全部为空或缺失，`$sum` 返回 `0`，去重求和也返回 `0`
   - 没有值时，`Avg`、`Min`、`Max` 在所有数据源上都返回 `nil`
+- 在 MySQL 上，对整型列求 `AVG` 会返回有限精度的 `DECIMAL`（默认保留 4 位小数），末位小数可能与其他后端略有差异
+- 设置显式排序后，尚未出现在排序列表中的分组键会按声明方向自动追加为 tie-breaker，保证分组分页顺序确定
+- 所有后端均支持 `map` 结果类型（如 `map[string]any`）；无分组且无匹配数据时返回已初始化的空 map。在 GORM 上，map 键须兼容字符串（`string`、具名字符串类型或 `any`），并会拒绝整数转 `string`、切片转定长数组等不安全反射转换
 - 目前只有 `Count` 和 `Sum` 支持 distinct
 - HAVING 当前只支持按指标别名过滤，且比较值需为数值；分组游标分页暂不支持
 - 字段谓词会经过结构化校验，不支持直接传入任意 SQL、MongoDB 或 Elasticsearch 原始表达式
@@ -1584,10 +1594,11 @@ statement, err := query.Explain(ctx)
 | `SetFilter(...)` | 所有构建器 | 设置数据源专属过滤条件 |
 | `SetSort(...)` | 所有构建器 | 设置数据源专属排序条件 |
 | `Clone()` | 所有构建器 | 创建独立副本，用于并发分叉查询 |
-| `SetESIndex(index)` | `ElasticSearchBuilder` | 设置/修改 ES 索引名 |
+| `SetESIndex(index)` | `ElasticSearchBuilder` | 设置/修改 ES 索引名（切换索引时自动关闭旧内部 PIT） |
 | `SetPitKeepAlive(keepAlive)` | `ElasticSearchBuilder` | 设置 PIT（Point-in-Time）保活时长 |
 | `SetPITID(pitID)` | `ElasticSearchBuilder` | 设置 PIT ID，用于跨请求分页续查 |
 | `QueryPageWithPIT(ctx)` | `ElasticSearchBuilder` | 执行基于 PIT 的单批次分页查询，返回 `*core.ESPITPageResult` |
+| `Close()` | `ElasticSearchBuilder` | 幂等关闭 `QueryPage` 保留的内部 PIT（实现 `io.Closer`） |
 | `Explain(ctx)` | 所有构建器 | 预览生成的查询语句（Dry Run） |
 
 ### List 查询选项

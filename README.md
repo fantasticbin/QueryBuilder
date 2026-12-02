@@ -150,8 +150,9 @@ b := builder.NewBuilder[MyEntity](MyDataSource, data)
 ```
 
 - For a registered source, `NewBuilder` returns your custom builder; an **unregistered** source returns a `Querier` whose `Query*` / `Explain` yield `ErrDataSourceInvalid` (no panic).
+- Registrations are keyed by `(DataSource, entity type R)`, so the same custom data source can register separate factories for multiple entity types without overwriting each other.
 - Built-in sources (`Gorm` / `MongoDB` / `ElasticSearch`) cannot be overridden — `RegisterBuilder` panics to protect them.
-- Passing `factory == nil` deletes a previous registration, useful for test cleanup.
+- Passing `factory == nil` deletes the registration for `(DataSource, R)` only, useful for test cleanup.
 - A custom `Querier` used with `QueryCursor` + `CacheMiddleware` should implement `CursorValueOverlayer` so each batch's cursor is injected into `GetQueryMeta` (see Cache section).
 
 ### 2. Using List with Options Pattern
@@ -470,7 +471,7 @@ b.Use(middleware.CacheMiddleware[User](cache, 5*time.Minute, func(ctx context.Co
 result, err := b.QueryList(ctx)
 ```
 
-`CacheMiddleware` and `AggregateCacheMiddleware` pass through — skipping the cache layer entirely — when `cache` or the key function is nil. Concurrent misses for the same key are coalesced into a single query via `singleflight`. To drop an entry, call `middleware.DeleteCache`: backends may implement `CacheBackend` (Lookup/Store/Delete with error returns) or a standalone `Delete(ctx, key) error` method; if neither is implemented, `ErrCacheDeleteUnsupported` is returned.
+`CacheMiddleware` and `AggregateCacheMiddleware` pass through — skipping the cache layer entirely — when `cache` is nil, the key function is nil or returns `""`, or `ttl <= 0`; `nil` results are not cached. Concurrent misses for the same key are coalesced via a context-isolated flight group (`cacheFlightGroup`): canceling one caller never aborts other concurrent waiters, the underlying query is canceled automatically once all waiters cancel, and concurrent waiters receive isolated result copies so mutating a result never races across callers. To drop an entry, call `middleware.DeleteCache`: backends may implement `CacheBackend` (Lookup/Store/Delete with error returns) or a standalone `Delete(ctx, key) error` method; if neither is implemented, `ErrCacheDeleteUnsupported` is returned.
 
 ### Cache Key Strategy
 
@@ -495,7 +496,7 @@ The `DefaultCacheKeyBuilder` generates deterministic, collision-resistant cache 
 | `prefix` | `DefaultCacheKeyBuilder.Prefix` | Business resource name (e.g. `"users"`, `"orders"`) |
 | `datasource` | `QueryMeta` | Data source type (Gorm/MongoDB/ES) |
 | `fields` | `QueryMeta` | Field projection list |
-| `pagination` | `QueryMeta` | start, limit, needTotal, totalLimit, needPagination, isCursorQuery, isPITQuery, cursorFields, cursorValues |
+| `pagination` | `QueryMeta` | start, limit, needTotal, totalLimit, needPagination, isCursorQuery, isPageQuery, isPITQuery, cursorFields, cursorValues |
 | `filter` | `DefaultCacheKeyBuilder.Hints` | Query filter conditions |
 | `sort` | `DefaultCacheKeyBuilder.Hints` | Sort conditions |
 | `extra` | `DefaultCacheKeyBuilder.Hints` | Additional dimensions (e.g. tenant_id) |
@@ -621,13 +622,13 @@ b.Use(middleware.CacheMiddlewareWithKeyBuilder[User](cache, 5*time.Minute, MyCac
 
 #### Key Stability & Isolation Guarantees
 
-- **Stable**: Same inputs always produce the same key (`encoding/json` sorts map keys lexicographically, ensuring deterministic serialization + SHA1).
-- **Isolated**: Different prefix / filter / sort / pagination / extra values produce different keys. Pagination includes `cursorValues`, so `QueryPage` pages and `QueryCursor` batches do not share a key.
+- **Stable**: Same inputs always produce the same key (`encoding/json` sorts map keys lexicographically, ensuring deterministic serialization + SHA-256).
+- **Isolated**: Different prefix / filter / sort / pagination / extra values produce different keys. Pagination includes `isPageQuery` and `cursorValues`, so `QueryPage` pages and `QueryCursor` batches never collide or poison each other's `HasMore` state.
 - **Defensive**: Non-serializable values (functions, channels) are gracefully degraded to string representations, avoiding empty-key collisions.
 - **Fallback**: Falls back to `fmt.Sprintf` formatting when JSON serialization fails, ensuring the key is never empty.
 - **Empty-result caching**: Empty query results are still cached to prevent cache penetration.
 - **Clone-safe**: Each Clone instance uses its own `DefaultCacheKeyBuilder` with independent `Hints`, ensuring no shared mutable state.
-- **Typed cursors**: Cached `NextCursorValues` keep their original Go types (`int64`, `uint32`, `time.Time`, …). Legacy untyped JSON numbers restore as `int64` when they are whole numbers.
+- **Typed cursors**: Cached `NextCursorValues` keep their original Go and MongoDB BSON types (`int64`, `uint32`, `time.Time`, `bson.ObjectID`, `bson.DateTime`, `bson.Decimal128`, `bson.Timestamp`, `bson.Binary`, `bson.Symbol`, …). Legacy untyped JSON numbers restore as `int64` when they are whole numbers.
 - **Custom Querier**: `QueryCursor` batches are cached per cursor value. A custom `Querier` must implement the `CursorValueOverlayer` interface (`OverlayCursorValues`) so each batch's cursor is injected into `GetQueryMeta`; otherwise all batches share the initial cursor and cache keys are not isolated by page (silent degradation).
 
 > **Note:** `CacheMiddleware` / `CacheMiddlewareWithKeyBuilder` automatically bypass `ElasticSearchBuilder.QueryPageWithPIT`. PIT pages depend on evolving `pit_id` and `cursor_values`, so the built-in cache middleware skips cache read/write and calls the next query handler directly. Other middleware, including `ObservabilityMiddleware`, still runs for PIT queries. `QueryCursor` batches are cached as `CursorPageResult` so a hit can restore `NextCursorValues` and continue iteration.
@@ -721,7 +722,7 @@ Behavior notes:
 - Configure `SignalOrder` to change completion dispatch order. The default remains `trace -> metrics -> logger`; omitted known signals are appended in default order, while duplicate or unknown values are ignored.
 - When `Logger`, `Metrics`, and `Tracer` are all nil, the middleware bypasses observability work and calls the next handler directly.
 - Observer adapters are best-effort: panics from `Logger`, `Metrics`, `Tracer`, `AttributeProvider`, `OperationNameBuilder`, or `ErrorClassifier` are isolated and do not interrupt the query.
-- Default operation names are `querybuilder.<DataSource>.list`, `querybuilder.<DataSource>.cursor`, and `querybuilder.ElasticSearch.pit_cursor` for PIT + `search_after`.
+- Default operation names are `querybuilder.<DataSource>.list`, `querybuilder.<DataSource>.cursor`, `querybuilder.<DataSource>.cursor_page` for `QueryPage`, and `querybuilder.ElasticSearch.pit_cursor` for PIT + `search_after`.
 - `QueryCursor` emits one event per fetched batch as `ResultKindCursorPage` (the batch carries `NextCursorValues` for cache resume). `QueryPage` and `QueryPageWithPIT` emit one event per returned page.
 - Validation/configuration errors that happen before the middleware pipeline starts are not emitted by this middleware. If you need full API-entry observability, record those call-site errors at your service boundary as well.
 - `DefaultErrorClassifier` returns stable names for context cancellation and deadline errors: `context_canceled` and `context_deadline_exceeded`.
@@ -789,7 +790,8 @@ This approach is safe for `Clone` scenarios because each clone's middleware pipe
 | `TotalLimit` | `uint32` | Total count cap; `0` means exact count |
 | `NeedPagination` | `bool` | Whether pagination is enabled |
 | `Fields` | `[]string` | Field projection list |
-| `IsCursorQuery` | `bool` | Whether this is a cursor query |
+| `IsCursorQuery` | `bool` | Whether this is a cursor query (`QueryCursor` / `QueryPage` / `QueryPageWithPIT`) |
+| `IsPageQuery` | `bool` | Whether this is a single-batch page query (`QueryPage` / `QueryPageWithPIT`) |
 | `IsPITQuery` | `bool` | Whether this is an Elasticsearch PIT + `search_after` query |
 | `CursorFields` | `[]string` | Cursor pagination sort fields |
 | `CursorValues` | `[]any` | Initial cursor values passed by the caller for resume/app pagination scenarios |
@@ -1245,8 +1247,11 @@ b.SetLimit(20)
 
 page, err := b.QueryPage(ctx)
 // PIT is opened on the first page and kept on this builder while HasMore=true;
-// it is closed when HasMore=false or the query errors.
+// it is closed when HasMore=false, on error, when SetESIndex switches indices,
+// or via defer b.Close() if you stop paginating early.
 ```
+
+`ElasticSearchBuilder` implements `io.Closer`: call `defer b.Close()` when reusing a builder across pages in case iteration stops before `HasMore=false`. When calling `List.QueryPage`, the ephemeral builder's internal PIT is closed automatically before `QueryPage` returns so handles do not leak.
 
 `QueryPage` also honors `SetStart` as a single-field numeric cursor, same as GORM and MongoDB, when `SetCursorValue` is not set.
 
@@ -1462,7 +1467,7 @@ Grouped aggregate results use offset pagination: `SetStart(start)` skips groups 
 
 > **API symmetry with list/cursor queries:** The aggregate builders deliberately expose the **same** pagination API as the list and cursor builders — `SetStart` / `SetLimit` / `SetNeedTotal` / `SetTotalLimit` — and `Result.Total` mirrors `core.ListResult.Total`. This lets a shared paginated UI component (offset + total footer) drive both list and aggregate views without branching. The default `needTotal=true` matches the list-query default, and the aggregate cache/observability middleware keys on the same pagination dimensions (`start`, `limit`, `needTotal`, `totalLimit`) so cache keys and metrics stay consistent across both.
 
-> ⚠️ **Elasticsearch full-scan risk:** Grouped queries must scan every composite page when `needTotal` is true with no `totalLimit`, or when ordering cannot be expressed by composite source order (metric / non-prefix sort). HAVING is applied per page via a server-side `bucket_selector`; metric sort still materializes the remaining buckets on the client. For high-cardinality groupings, prefer `SetNeedTotal(false)` to skip the total, or `SetTotalLimit(n)` to cap it. `Explain` marks `full_scan` in `client_post_processing` and reports the triggering `total` / `orders` flags.
+> ⚠️ **Elasticsearch full-scan risk:** Grouped queries must scan every composite page when `needTotal` is true with no `totalLimit`, or when ordering cannot be expressed by composite source order (metric / non-prefix sort). HAVING is pushed down per page via a server-side `bucket_selector` for standard numeric metrics (while `SumDistinct` / `scripted_metric` HAVING falls back to client-side filtering because ES `buckets_path` does not support `scripted_metric`), and pagination continues using `after_key` even when an entire page is filtered out; metric sort still materializes the remaining buckets on the client. For high-cardinality groupings, prefer `SetNeedTotal(false)` to skip the total, or `SetTotalLimit(n)` to cap it. `Explain` marks `full_scan` in `client_post_processing` and reports the triggering `total` / `orders` flags.
 
 Time buckets are available with `GroupByDate` or `GroupByDateWithTimeZone` when a date/time field should be truncated before grouping:
 
@@ -1540,9 +1545,9 @@ Call `Explain` when you want to see what will be sent to the data source. It ret
 statement, err := query.Explain(ctx)
 ```
 
-For distinct counts and sums, GORM emits `COUNT(DISTINCT field)` or `SUM(DISTINCT field)`, and MongoDB uses exact two-stage `$group` branches. Elasticsearch uses approximate `cardinality` for distinct counts and `scripted_metric` for distinct sums; high-cardinality distinct sums keep unique values in aggregation state, so use them only on bounded numeric fields.
+For distinct counts and sums, GORM emits `COUNT(DISTINCT field)` or `SUM(DISTINCT field)`, and MongoDB uses a single-stage `$addToSet` accumulator with `$project` null filtering (no `$facet`). Elasticsearch uses approximate `cardinality` for distinct counts and `scripted_metric` for distinct sums (handling both single- and multi-valued numeric fields); high-cardinality distinct sums keep unique values in aggregation state, so use them only on bounded numeric fields.
 
-`Explain` output also includes a compact `PlanFlags` bitmask for date groups, conditional/distinct metrics, MongoDB facet usage, Elasticsearch scripted metrics, and Elasticsearch client-side post-processing. The same summary is available from `Meta().Plan`; use `Plan.Has(flag)` for individual checks. `AggregateObservabilityMiddleware` still records expanded aggregate attributes, including group, metric, HAVING, and order counts derived from the spec.
+`Explain` output also includes a compact `PlanFlags` bitmask for date groups, conditional/distinct metrics, MongoDB `$addToSet` distinct usage, Elasticsearch scripted metrics, and Elasticsearch client-side post-processing. The same summary is available from `Meta().Plan`; use `Plan.Has(flag)` for individual checks. `AggregateObservabilityMiddleware` still records expanded aggregate attributes, including group, metric, HAVING, and order counts derived from the spec.
 
 #### Current Limits
 
@@ -1556,7 +1561,7 @@ For distinct counts and sums, GORM emits `COUNT(DISTINCT field)` or `SUM(DISTINC
   - `Avg`, `Min`, and `Max` return `nil` on every backend when there are no values
 - On MySQL, `AVG` over integer columns returns a `DECIMAL` with limited scale (4 extra digits by default), so averages can differ slightly from other backends in the last decimal places
 - When explicit orders are set, the group keys that are not already ordered are appended (in their declared direction) as tie-breakers, so pagination over grouped results is deterministic
-- Map result types (for example `map[string]any`) are supported on every backend; a query without `Groups` that matches no data returns an initialized empty map
+- Map result types (for example `map[string]any`) are supported on every backend; a query without `Groups` that matches no data returns an initialized empty map. On GORM, map keys must be string-compatible (`string`, named string types, or `any`), and unsafe reflection conversions (such as `int64` to `string` or slice to fixed array) are rejected with an error
 - Distinct is currently supported only for `Count` and `Sum`
 - HAVING currently filters metric aliases only and accepts numeric comparison values; grouped cursor pagination is not supported yet
 - Field predicates are intentionally structured and validated; arbitrary raw SQL, MongoDB, or Elasticsearch expressions are not accepted
@@ -1592,10 +1597,11 @@ For distinct counts and sums, GORM emits `COUNT(DISTINCT field)` or `SUM(DISTINC
 | `SetFilter(...)` | All builders | Set data source specific filter |
 | `SetSort(...)` | All builders | Set data source specific sort |
 | `Clone()` | All builders | Create an independent copy for concurrent forking |
-| `SetESIndex(index)` | `ElasticSearchBuilder` | Set/change ES index name |
+| `SetESIndex(index)` | `ElasticSearchBuilder` | Set/change ES index name (closes any stale internal PIT when switching indices) |
 | `SetPitKeepAlive(keepAlive)` | `ElasticSearchBuilder` | Set PIT (Point-in-Time) keep-alive duration |
 | `SetPITID(pitID)` | `ElasticSearchBuilder` | Set PIT ID for cross-request pagination resumption |
 | `QueryPageWithPIT(ctx)` | `ElasticSearchBuilder` | Execute single-batch PIT-based pagination, returns `*core.ESPITPageResult` |
+| `Close()` | `ElasticSearchBuilder` | Idempotently close any internal PIT retained by `QueryPage` (`io.Closer`) |
 | `Explain(ctx)` | All builders | Preview generated query (Dry Run) |
 
 ### List QueryOptions

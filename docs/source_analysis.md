@@ -169,7 +169,7 @@ type Querier[R any] interface {
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
 | `builder.go`、`core/data.go`、`agg/spec.go` 中的 `Err*` | Go blog：[Working with Errors](https://go.dev/blog/go1.13-errors)；Dave Cheney 等关于哨兵错误（sentinel）与错误包装（wrapping）的讨论 |
-| `util/util.go`：`PanicToError`、`panicError.Unwrap` | 同上；`runtime/debug.Stack` 用于并发路径上的调用栈 |
+| `util/util.go`：`PanicToError`、`panicError.Unwrap`、`panicValueError` | 同上；通过具名错误类型保留错误链并避免 `fmt.Errorf` 反射装箱 |
 
 ### 2.8 位掩码标志（Bitmask Flags）
 
@@ -202,6 +202,60 @@ func (f PlanFlags) Has(flag PlanFlags) bool {
 | --- | --- |
 | `agg/spec.go`：`PlanFlags`、`PlanFlags.Has`、`AnalyzeSpec` | Go 规范中的 [iota](https://go.dev/ref/spec#Iota)；标准库同类用法：`log.Logger` 的 flags、`os.FileMode` 位或组合；位标志（bit flags）惯用法 |
 
+### 2.9 类型擦除与 `reflect.TypeFor[R]()` 复合键
+
+**定义**  
+Go 泛型函数无法直接作为值存入非泛型容器；通过「函数签名类型擦除（返回 `any`）+ `reflect.TypeFor[R]()` 构造复合键」，可在统一全局注册表中按 `(数据源, 实体类型)` 精确隔离不同实体类型的工厂。
+
+**项目中的形态**
+
+```go
+type builderFactoryKey struct {
+    dataSource core.DataSource
+    resultType reflect.Type
+}
+
+type builderFactory func(data *core.DBProxy) any
+
+// key := builderFactoryKey{dataSource: ds, resultType: reflect.TypeFor[R]()}
+```
+
+同一自定义数据源同时注册 `User` 和 `Order` 时互不覆盖，注销单个类型也不会误删其他类型。
+
+| 项目出处 | 理论/社区出处 |
+| --- | --- |
+| `builder_factory.go`：`builderFactoryKey`、`RegisterBuilder`、`lookupCustomBuilder` | Go 1.22+ [`reflect.TypeFor`](https://pkg.go.dev/reflect#TypeFor)（免 `(*T)(nil)` 技巧获取泛型类型）；类型擦除（Type Erasure）与类型键注册表 |
+
+### 2.10 带类型标签的异构序列化（Tagged Union JSON）
+
+**定义**  
+标准库 `encoding/json` 反序列化 `[]any` 时会把所有数字转为 `float64`，且无法保留 `time.Time` 或数据库驱动特有类型。通过为每个元素包装 `{t: 类型标签, v: json.RawMessage}` 实现无损往返，并保留对无标签旧数据的向后兼容。
+
+**项目中的形态**
+
+- `typedCursorValues` 编码时记录具名类型（`int64`、`uint32`、`time.Time`、`[]byte` 及 MongoDB `bson.ObjectID`、`bson.DateTime`、`bson.Decimal128`、`bson.Timestamp`、`bson.Binary`、`bson.Symbol`）
+- 解码时先通过 `looksTaggedCursorArray` 探测格式：新格式按标签精准还原原生类型；旧版无标签数组走 `json.Decoder.UseNumber()`，能整除的数字还原为 `int64`
+
+| 项目出处 | 理论/社区出处 |
+| --- | --- |
+| `middleware/cache_cursor.go`：`typedCursorValues`、`encodedCursorValue`、`looksTaggedCursorArray` | 代数数据类型中的标签联合（Tagged Union / Discriminated Union）；Go `json.RawMessage` 两阶段延迟解码 |
+
+### 2.11 反射类型转换安全守卫（Safe Reflection Coercion）
+
+**定义**  
+泛型与反射结合做动态类型映射时，`reflect.Type.ConvertibleTo` 的语义比直觉更宽泛，需显式拦截会造成静默数据损坏或运行期 panic 的转换组合。
+
+**项目中的形态**
+
+- `validateMapResultType`：扫描 SQL 结果到泛型 `map` 前校验键类型兼容 `string`（`string`、具名字符串类型或 `any`），避免对 `map[int]any` 执行 `Convert` 时 panic
+- `canConvertMapColumnValue`：显式拒绝两类 `ConvertibleTo == true` 的危险转换——**整数 → `string`**（Go 会按 Unicode 码点编码，如 `int64(65) -> "A"`）与 **Go 1.20+ 切片 → 定长数组/数组指针**（切片长度不足时 panic）
+- `newResultRow[A]()`：对 `map` 结果行使用 `reflect.MakeMap` 预初始化，防止空结果行返回 `nil map` 导致调用方写入 panic
+
+| 项目出处 | 理论/社区出处 |
+| --- | --- |
+| `agg/gorm.go`：`scanGormRows`、`validateMapResultType`、`canConvertMapColumnValue` | Go 规范 [Conversions](https://go.dev/ref/spec#Conversions)；`go vet` 的 `stringintconv` 检查背景 |
+| `agg/spec.go`：`newResultRow`、`isMapResult` | Go `reflect.TypeFor` + `reflect.MakeMap` 安全初始化习惯 |
+
 ---
 
 ## 3. 设计模式
@@ -224,10 +278,10 @@ type DataSourceAdapter interface {
 | --- | --- |
 | `core/data.go`；`builder.go` 中 `New*Adapter` / `NewDBProxyWithAdapters` | GoF **适配器（Adapter）**；六边形 / 端口适配器（Ports & Adapters）中的「出站适配器」 |
 
-### 3.2 工厂方法（Factory Method）
+### 3.2 工厂方法（Factory Method）与空/错误对象模式
 
 **意图**  
-按 `DataSource` 枚举创建对应的 Builder，对外只暴露 `Querier[R]`。
+按 `DataSource` 枚举创建对应的 Builder，对外只暴露 `Querier[R]`；未注册的未知数据源不再在构造期 panic，而是返回实现了 `Querier[R]` 的 `unsupportedQuerier[R]`，将错误延迟到执行期以 `ErrDataSourceInvalid` 统一返回。
 
 ```go
 func NewBuilder[R any](ds core.DataSource, data *core.DBProxy) Querier[R] {
@@ -235,7 +289,11 @@ func NewBuilder[R any](ds core.DataSource, data *core.DBProxy) Querier[R] {
     case core.Gorm: return NewGormBuilder[R](data)
     case core.MongoDB: return NewMongoBuilder[R](data)
     case core.ElasticSearch: return NewElasticSearchBuilder[R](data, "")
-    default: panic(...)
+    default:
+        if querier, ok := lookupCustomBuilder[R](ds, data); ok {
+            return querier
+        }
+        return unsupportedQuerier[R]{dataSource: ds}
     }
 }
 ```
@@ -243,6 +301,7 @@ func NewBuilder[R any](ds core.DataSource, data *core.DBProxy) Querier[R] {
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
 | `builder.go`：`NewBuilder`；`list.go`：`buildQuerier` 内调用 | GoF **工厂方法（Factory Method）**；简单工厂变体 |
+| `builder_factory.go`：`RegisterBuilder`、`unsupportedQuerier` | **空对象 / 错误对象模式（Null Object / Error Object）**，保持链式 API 不断裂并统一错误出口 |
 
 ### 3.3 模板方法（Template Method）
 
@@ -364,11 +423,11 @@ type Middleware[R any] func(
 
 - 游标遍历可用 PIT 固定索引快照，降低 refresh 导致的排序漂移
 - `QueryPageWithPIT` 返回 `ESPITPageResult`（含 `PitID`，可跨请求续查）
-- 内部自动创建 / 关闭 PIT，关闭时使用独立的超时上下文（timeout context），避免请求取消导致资源泄漏
+- 内部自动创建 / 关闭 PIT，关闭时使用独立的超时上下文（timeout context），避免请求取消导致资源泄漏；`ElasticSearchBuilder` 同时实现 `io.Closer`（`Close()`）并在 `SetESIndex` 切换索引及 `List.QueryPage` 返回时自动回收一次性 PIT
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `elasticsearch_builder.go`：`QueryPageWithPIT`、`closePIT`、`SetPITID`、`SetPitKeepAlive` | Elasticsearch 官方 [Point in Time API](https://www.elastic.co/guide/en/elasticsearch/reference/current/point-in-time-api.html)、[search_after](https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html) |
+| `elasticsearch_builder.go`：`QueryPageWithPIT`、`Close`、`closePIT`、`SetPITID`、`SetPitKeepAlive` | Elasticsearch 官方 [Point in Time API](https://www.elastic.co/guide/en/elasticsearch/reference/current/point-in-time-api.html)、[search_after](https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html) |
 | `core/result.go`：`ESPITPageResult` | 同上 |
 | `option.go`：`WithPITID` 等 | 同上 |
 
@@ -380,18 +439,21 @@ type Middleware[R any] func(
 | --- | --- |
 | `QuerierExplain`；各 `*Builder.Explain` | SQL `EXPLAIN`；调试期的试运行（Dry Run）习惯 |
 
-### 4.5 跨后端聚合 DSL（`agg` 包）
+### 4.5 跨后端聚合 DSL（`agg` 包）与语义对齐
 
 **要点**
 
-- `Spec` 描述分组（GroupBy）、计数 / 求和 / 平均 / 最小 / 最大（Count/Sum/Avg/Min/Max）、条件指标、HAVING、排序、Limit
+- `Spec` 描述分组（GroupBy）、时间桶、计数 / 求和 / 平均 / 最小 / 最大（Count/Sum/Avg/Min/Max）、条件指标、HAVING、排序、分页（Start/Limit）
 - 再翻译为 SQL / Mongo 聚合管道（Aggregation Pipeline）/ ES 复合聚合（Composite Aggregation）
-- 字段名、表达式用正则校验，降低注入与非法 DSL 的风险
-- 同样具备中间件、克隆（Clone）、Explain 能力
+- **IR 规范化与确定性分页**：`normalizeSpec` 通过 `canonicalizeAliasReferences` 把 `Orders`/`Havings` 的大小写不敏感别名引用对齐为声明大小写（兼容 PostgreSQL 双引号 / Mongo / ES）；`effectiveOrders` 自动按声明方向追加未出现的分组键作为 tie-breaker，保证同值分页顺序确定
+- **跨引擎空值语义对齐**：MongoDB 聚合表达式中 BSON 遵循全序 `missing < null < number`，`agg/mongo.go` 为 `Lt`/`Lte`/`Gt`/`Gte`/`Between` 显式追加字段存在且非空守卫，与 SQL 三值逻辑和 ES 行为一致
+- **谓词下推与优雅降级**：ES 常规指标 `HAVING` 下推为服务端 `bucket_selector` 减少传输，而 `SumDistinct`（`scripted_metric`）因 ES `buckets_path` 不支持自动跳过下推并回退客户端过滤；`elasticCompositeHasMore` 在整页桶被过滤空时仍凭推进的 `after_key` 继续翻页，同时防重复 `after_key` 死循环
+- 字段名、表达式用正则校验，降低注入与非法 DSL 的风险；同样具备中间件、克隆（Clone）、Explain 能力
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `agg/spec.go`、`agg/builder.go`、`agg/gorm.go`、`agg/mongo.go`、`agg/elasticsearch.go` | 领域 DSL / 中间表示（IR）再代码生成（codegen）；SQL GROUP BY；Mongo `$group`；ES 聚合（aggregations） |
+| `agg/spec.go`、`agg/builder.go`、`agg/gorm.go`、`agg/mongo.go`、`agg/elasticsearch.go` | 领域 DSL / 中间表示（IR）规范化与代码生成；查询优化中的谓词下推（Predicate Pushdown）与降级执行 |
+| `agg/mongo.go`：`mongoConditionExpr`；`agg/elasticsearch.go`：`elasticHavingSupportsBucketSelector`、`elasticCompositeHasMore` | SQL 三值逻辑 vs MongoDB [BSON Comparison Order](https://www.mongodb.com/docs/manual/reference/bson-type-comparison-order/)；ES `composite` + `bucket_selector` 分页语义 |
 | `middleware/aggregate_*.go` | 聚合场景下横切能力的复用 |
 
 ---
@@ -408,7 +470,7 @@ type Middleware[R any] func(
 
 ### 5.2 并发查询（数据 + 总数）
 
-列表查询常并行执行「拉取数据」与「COUNT」，用 `util.WaitAndGoWithContext` 封装 `errgroup`，并捕获 goroutine 内的 panic、附带调用栈（stack）。
+列表查询常并行执行「拉取数据」与「COUNT」，用 `util.WaitAndGoWithContext` 封装 `errgroup`，并在 goroutine 内通过 `PanicToError` 捕获 panic 转为带错误链的 `error`。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
@@ -425,18 +487,19 @@ type Middleware[R any] func(
 | `DefaultCacheKeyBuilder` | 规范化 JSON 载荷 + **SHA-256** 摘要 → `qb:cache:<hex>` | 同上 |
 | `CacheKeyHints` | 过滤 / 排序 / 附加信息（如多租户标识） | 同上 |
 
-### 5.4 缓存防穿透（singleflight）
+### 5.4 缓存防击穿（Context 隔离并发合并）
 
 **定义**  
-`CacheMiddleware` 与 `AggregateCacheMiddleware` 在缓存未命中时，用 `golang.org/x/sync/singleflight` 合并同一 key 的并发请求：同 key 只有一个请求真正落到后端查询，其余请求等待并共享其结果，避免热点 key 失效瞬间的缓存击穿（cache stampede / dogpile effect）。
+`CacheMiddleware` 与 `AggregateCacheMiddleware` 在缓存未命中时，通过自研的 `cacheFlightGroup`（`middleware/cache_flight.go`）合并同一 key 的并发请求：同 key 只有一个请求真正落到后端查询，避免热点 key 失效瞬间的缓存击穿（cache stampede / dogpile effect）。相比直接透传调用方 `ctx` 的标准 `singleflight.Group`，`cacheFlightGroup` 基于 `context.WithoutCancel` 与等待者引用计数实现 context 隔离：单个调用方超时/取消不会级联中断其他等待者，全部等待者取消时主动取消底层查询；同时为并发共享者返回独立反序列化/克隆副本，避免共享可变指针引发并发读写竞争。
 
 **要点**
 - 缓存读取或反序列化失败均视为未命中，不阻断查询
-- `cache` 为 nil 或 key 函数为 nil 时直接透传，不执行缓存逻辑
+- `cache` 为 nil、key 函数为 nil 或返回 `""`、`ttl <= 0` 时直接透传；`result == nil` 不写缓存
+- 游标缓存（`middleware/cache_cursor.go`）带类型标签保存标量、时间与 MongoDB 原生 BSON 类型（`ObjectID`/`DateTime`/`Decimal128` 等），避免缓存命中后续查类型漂移
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `middleware/cache.go`、`middleware/aggregate_cache.go`：`group.Do(key, ...)` | [golang.org/x/sync/singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight)；缓存击穿 / 惊群防护的经典做法 |
+| `middleware/cache_flight.go`、`middleware/cache.go`、`middleware/aggregate_cache.go`：`cacheFlightGroup.do` | Singleflight 并发请求合并模式 + `context.WithoutCancel` 引用计数取消隔离；缓存击穿 / 惊群防护 |
 
 ### 5.5 可观测性中间件（厂商无关）
 
@@ -450,27 +513,29 @@ type Middleware[R any] func(
 
 | 层级 | 行为 | 出处 |
 | --- | --- | --- |
-| `List` | `recoverListError` 将 panic 转为 error | `list.go` |
-| 并发工具 | 恢复（recover）+ 调用栈（stack）→ error | `util/util.go` |
+| `List` | `recoverListError` / `recoverCursorError` 将 panic 转为 error | `list.go` |
+| 并发工具 | `PanicToError` 捕获 panic 转为轻量 `panicError`（保留 `Unwrap()` 错误链） | `util/util.go` |
 | 观测中间件 | 记录后重新抛出，避免吞掉严重错误 | `middleware/observability.go`（及相关测试） |
 
 ### 5.7 查询元信息快照（QueryMeta）
 
-中间件通过 `GetQueryMeta()` 拿到数据源、分页、游标、PIT 标志、开始时间等**只读快照**（切片字段均为拷贝），无需往 context 中塞入私有键（key）。
+中间件通过 `GetQueryMeta()` 拿到数据源、分页、游标、分页查询标志（`IsPageQuery`）、PIT 标志、开始时间等**只读快照**（切片字段均为拷贝），无需往 context 中塞入私有键（key）。`List[R]` 内部通过 `sync.RWMutex` 保护最近一次独立查询的 `metaSnapshot`，并发调用 `Query*` 与 `GetQueryMeta` 无数据竞争。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `core/meta.go`；`builder.GetQueryMeta` | 避免滥用 context 传值（Go 社区惯例）；只读快照防止别名修改 |
+| `core/meta.go`；`builder.GetQueryMeta`；`list.go` | 避免滥用 context 传值（Go 社区惯例）；只读快照防止别名修改与并发竞争 |
 
 ### 5.8 测试体系
 
 - 标准库 `testing` + 表驱动测试习惯（各 `*_test.go`）
 - **gomock** 生成的泛型 `MockQuerier[R]`（`mock_querier.go`）
-- 覆盖克隆（Clone）、游标、中间件、缓存、可观测性、聚合等场景
+- **无端口依赖的进程内协议桩**：通过自定义 `http.RoundTripper` + `elastic.NewSimpleClient` 在进程内验证真实 HTTP 请求/响应与 PIT 清理；通过最小 `database/sql/driver`（`fakeRowsDriver`）在无外部数据库条件下验证 GORM 扫描与反射解码
+- 覆盖克隆（Clone）、游标、中间件、缓存、可观测性、聚合等场景，并配有可选的 `integration` build tag 真实集成测试
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
 | `mock_querier.go`；`go.uber.org/mock` | 模拟（Mock）对象模式；[uber-go/mock](https://github.com/uber-go/mock)（原 golang/mock） |
+| `list_test.go` / `elasticsearch_builder_test.go` / `agg/elasticsearch_test.go`（`http.RoundTripper` 桩）；`agg/gorm_scan_test.go`（`fakeRowsDriver`） | Go 标准库 `net/http.RoundTripper` 传输层注入与 `database/sql/driver` 内存桩测试实践 |
 
 ### 5.9 性能与分配意识（小而实用的工程技巧）
 
@@ -480,14 +545,16 @@ type Middleware[R any] func(
 | `strings.Builder` + `Grow` | 游标 SQL 片段拼接 | `util.BuildString` |
 | `PanicToError` 避免 `fmt.Errorf` 反射装箱 | 降低 recover 路径上的分配 | `util/util.go` 注释 |
 | 游标字段解析缓存 | GORM 模式（schema）解析结果缓存 | `gorm_builder.go` 字段 `cursorFieldCache` |
+| 驱动缓冲区所有权深拷贝与复用 | `lastRaw = append(lastRaw[:0], cursor.Current...)` 既隔离 Mongo 驱动内部缓冲生命周期，又在单批次内复用同一底层数组，配合 `extractMongoCursorValues` 零反射点分提取 | `mongo_builder.go` |
+| 并发缓存按需拷贝 | `cacheFlightGroup` 领跑单调用方直接返回结果，仅对并发 `shared` 等待者反序列化/克隆独立副本，兼顾安全与热路径零额外拷贝 | `middleware/cache.go`、`middleware/aggregate_cache.go` |
 
 ### 5.10 资源生命周期（PIT 关闭）
 
-ES PIT 的关闭使用 `context.WithTimeout(context.Background(), ...)`，与请求上下文解耦，防止客户端取消后清理逻辑无法运行。
+ES PIT 的关闭使用 `context.WithTimeout(context.Background(), ...)`，与请求上下文解耦，防止客户端取消后清理逻辑无法运行。`ElasticSearchBuilder` 实现了 `io.Closer`（`Close()`）供提前终止翻页时主动释放，`SetESIndex` 切换索引时也会清理旧 PIT，`List.QueryPage` 则在返回前自动关闭一次性构建器的内部 PIT。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `elasticsearch_builder.go`：`closePIT` | `context.WithoutCancel` / Background 清理模式；资源获取 / 释放（acquire / release） |
+| `elasticsearch_builder.go`：`Close`、`closePIT`；`list.go`：`QueryPage` | `context.WithoutCancel` / Background 清理模式；Go `io.Closer` 资源获取 / 释放（acquire / release） |
 
 ---
 
@@ -503,25 +570,29 @@ ES PIT 的关闭使用 `context.WithTimeout(context.Background(), ...)`，与请
 | 语言 | 结构体嵌入                           | `builder` / `*Builder` / `ESPITPageResult` |
 | 语言 | 哨兵错误与错误链                     | `builder.go`、`core/data.go`、`agg/spec.go` |
 | 语言 | 位掩码标志（`1 << iota`）            | `agg/spec.go` `PlanFlags` |
+| 语言 | 类型擦除 + `reflect.TypeFor` 复合键  | `builder_factory.go` |
+| 语言 | 带类型标签的异构 JSON 序列化         | `middleware/cache_cursor.go` |
+| 语言 | 反射类型转换安全守卫                 | `agg/gorm.go`、`agg/spec.go` |
 | 模式 | 适配器（Adapter）                    | `core/data.go` |
-| 模式 | 工厂（Factory）                      | `NewBuilder` |
+| 模式 | 工厂（Factory）+ 空/错误对象         | `NewBuilder`、`builder_factory.go` |
 | 模式 | 模板方法（Template Method）          | `QueryList` + `doQuery` |
 | 模式 | 门面（Facade）                       | `list.go` |
 | 模式 | 原型 / 克隆（Prototype/Clone）       | 各 `Clone()` |
 | 模式 | 中间件 / 责任链（Middleware/CoR）    | `middleware.go` |
 | 模式 | 策略 / 作用域（Strategy/Scope）      | `scope.go` |
 | 模式 | 建造者（Builder）                    | 各 `*Builder` 与 `agg` 包 |
-| 模式 | 注册表（Registry）                   | `core/data.go` |
+| 模式 | 注册表（Registry）                   | `core/data.go`、`builder_factory.go` |
 | 查询 | 游标（Cursor）分页                   | `cursor.go` + 各 builder |
 | 查询 | ES 时间点快照（PIT）+ `search_after` | `elasticsearch_builder.go` |
 | 查询 | Explain                              | 各 Builder |
-| 查询 | 聚合 DSL                             | `agg/*` |
+| 查询 | 聚合 DSL、IR 规范化与下推降级        | `agg/*` |
 | 工程 | 上下文（Context）/ errgroup          | `util/util.go` |
 | 工程 | 可插拔缓存                           | `middleware/cache*.go` |
-| 工程 | singleflight 缓存防穿透              | `middleware/cache*.go` |
+| 工程 | Context 隔离并发合并缓存防击穿       | `middleware/cache*.go` |
 | 工程 | 可观测抽象                           | `middleware/observability.go` |
 | 工程 | Panic → error                        | `list.go`、`util` |
-| 工程 | gomock                               | `mock_querier.go` |
+| 工程 | 驱动缓冲区所有权拷贝与复用           | `mongo_builder.go` |
+| 工程 | gomock + 进程内协议/驱动桩测试       | `mock_querier.go`、`*_test.go` |
 
 ---
 
