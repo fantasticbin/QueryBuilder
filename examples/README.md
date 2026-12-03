@@ -25,7 +25,7 @@ go run ./explain
 | `clone` | Clone (Concurrent Forking) | template + Clone; concurrent filters; independent pages |
 | `cursor` | Cursor Pagination | `QueryCursor` stream and `QueryPage` load-more |
 | `cursor-advanced` | mixed direction / tie-breaker / early `break` | `-created_at,id`, auto `id`, stop after 2 rows |
-| `aggregate` | Aggregate Statistics | grouped `Count` / `CountDistinct` / `Sum` |
+| `aggregate` | Aggregate Statistics | grouped `Count` / `CountDistinct` / `Sum` and `map[string]any` results |
 | `aggregate-having` | Conditional Metrics, HAVING, `GroupByDate` | `CountIf` / `SumIf` / `Having` / `OrderByDesc` |
 | `aggregate-middleware` | Aggregate cache + observability | `AggregateCacheMiddleware` hit + slog |
 | `middleware` | Cache / Observability | in-memory cache, slog events, `DeleteCache` |

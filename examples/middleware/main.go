@@ -33,6 +33,8 @@ func main() {
 	b := builder.NewGormBuilder[demo.User](builder.NewDBProxyWithAdapters(builder.NewGormAdapter(db)))
 	b.SetFilter(func(db *gorm.DB) *gorm.DB {
 		return db.Where("status = ?", 1)
+	}).SetSort(func(db *gorm.DB) *gorm.DB {
+		return db.Order("created_at DESC")
 	})
 	b.SetAfterQueryHook(func(_ context.Context, result core.Result[demo.User], err error) {
 		if err != nil {

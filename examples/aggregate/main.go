@@ -56,4 +56,22 @@ func main() {
 	for _, note := range plan.Notes {
 		fmt.Println(" ", note)
 	}
+
+	fmt.Println("== Map result (no DTO struct) ==")
+	mapQuery := agg.NewGormBuilder[demo.Order, map[string]any](data)
+	mapQuery.GroupBy("region", "region").
+		Count("order_count").
+		Sum("amount", "amount_sum").
+		SetLimit(100)
+	mapQuery.SetFilter(func(db *gorm.DB) *gorm.DB {
+		return db.Where("status = ?", "paid")
+	})
+	mapResult, err := mapQuery.Query(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, row := range mapResult.Rows {
+		m := *row
+		fmt.Printf("  region=%v orders=%v sum=%v\n", m["region"], m["order_count"], m["amount_sum"])
+	}
 }
