@@ -1500,3 +1500,108 @@ func TestListQueryPageClosesEphemeralElasticSearchPIT(t *testing.T) {
 		t.Fatalf("expected DELETE /_pit request for pit-ephemeral, got %q", closedPITBody)
 	}
 }
+
+func TestListQueryCursor_RecoversIterationPanicButPropagatesCallerPanic(t *testing.T) {
+	ctx := context.Background()
+	data := NewDBProxyWithAdapters(NewGormAdapter(&gorm.DB{}))
+
+	t.Run("recovers_middleware_panic_during_iteration", func(t *testing.T) {
+		list := NewListWithData[TestEntity](Gorm, data)
+		list.Use(func(
+			ctx context.Context,
+			b Querier[TestEntity],
+			next func(context.Context) (core.Result[TestEntity], error),
+		) (core.Result[TestEntity], error) {
+			panic("middleware exploded")
+		})
+
+		var gotErr error
+		for _, err := range list.QueryCursor(ctx, WithCursorField("id"), WithLimit(2)) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+		}
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "query cursor panic recovered") || !strings.Contains(gotErr.Error(), "middleware exploded") {
+			t.Fatalf("expected recovered panic error, got %v", gotErr)
+		}
+	})
+
+	t.Run("recovers_before_hook_panic_during_iteration", func(t *testing.T) {
+		list := NewListWithData[TestEntity](Gorm, data)
+		list.SetBeforeQueryHook(func(ctx context.Context) context.Context {
+			panic("before hook boom")
+		})
+
+		var gotErr error
+		for _, err := range list.QueryCursor(ctx, WithCursorField("id")) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+		}
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "before hook boom") {
+			t.Fatalf("expected recovered beforeHook panic, got %v", gotErr)
+		}
+	})
+
+	t.Run("does_not_swallow_caller_loop_panic", func(t *testing.T) {
+		list := NewListWithData[TestEntity](Gorm, data)
+		list.Use(func(
+			ctx context.Context,
+			b Querier[TestEntity],
+			next func(context.Context) (core.Result[TestEntity], error),
+		) (core.Result[TestEntity], error) {
+			return &core.CursorPageResult[TestEntity]{
+				Items:            []*TestEntity{{ID: 1, Name: "Alice"}},
+				NextCursorValues: []any{uint32(1)},
+			}, nil
+		})
+
+		var caught any
+		func() {
+			defer func() {
+				caught = recover()
+			}()
+			for _, err := range list.QueryCursor(ctx, WithCursorField("id"), WithLimit(2)) {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				panic("caller loop bug")
+			}
+		}()
+
+		if caught != "caller loop bug" {
+			t.Fatalf("expected caller panic to propagate untouched, got %v", caught)
+		}
+	})
+
+	t.Run("refreshes_meta_start_time_after_iteration", func(t *testing.T) {
+		list := NewListWithData[TestEntity](Gorm, data)
+		list.Use(func(
+			ctx context.Context,
+			b Querier[TestEntity],
+			next func(context.Context) (core.Result[TestEntity], error),
+		) (core.Result[TestEntity], error) {
+			return &core.CursorPageResult[TestEntity]{
+				Items:            []*TestEntity{{ID: 1, Name: "Alice"}},
+				NextCursorValues: []any{uint32(1)},
+			}, nil
+		})
+
+		var count int
+		for _, err := range list.QueryCursor(ctx, WithCursorField("id"), WithLimit(2)) {
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			count++
+			_ = list.GetQueryMeta()
+		}
+		if count != 1 {
+			t.Fatalf("expected 1 item, got %d", count)
+		}
+		if list.GetQueryMeta().StartTime.IsZero() {
+			t.Fatal("expected List.GetQueryMeta() to refresh StartTime after iteration")
+		}
+	})
+}

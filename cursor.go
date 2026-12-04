@@ -80,12 +80,102 @@ func isUniformCursorDirection(fields []cursorSortField) (asc bool, ok bool) {
 	return first, true
 }
 
-// buildCursorIterator 构建游标迭代器
-// 封装"分批获取 → 逐条 yield → 更新游标值 → 继续获取"的迭代循环
+// cursorBatch 游标分批循环产出的单个内部批次（值类型，避免逐条迭代时的额外堆分配）
+type cursorBatch[R any] struct {
+	Items            []*R
+	NextCursorValues []any
+	Total            int64
+	HasMore          bool
+	IsFirstBatch     bool
+}
+
+// buildCursorBatchIterator 构建按批次产出的游标迭代器
+// 封装"检查 ctx → 分批获取 → 收集首批总数 → yield 非空批次 → 判断单批/尾批 → 更新游标"的迭代循环
+// 每次迭代该 seq 都会使用独立的 cursorValues 与 isFirstBatch 状态，可安全重复迭代
 // 参数:
 //
 //	ctx: 上下文
-//	cursorFields: 游标排序字段列表
+//	batchSize: 每批次获取的数据条数
+//	initialCursorValues: 初始游标值（为 nil 时从数据集起始位置开始）
+//	singleBatch: 是否只获取单批次
+//	fetchBatch: 分批获取函数，由各构建器提供
+//	totalPtr: 总数指针，用于接收首批次查询返回的总数（可为 nil）
+func buildCursorBatchIterator[R any](
+	ctx context.Context,
+	batchSize int,
+	initialCursorValues []any,
+	singleBatch bool,
+	fetchBatch cursorFetchBatch[R],
+	totalPtr *int64,
+) iter.Seq2[cursorBatch[R], error] {
+	return func(yield func(cursorBatch[R], error) bool) {
+		// 使用初始游标值（可能为 nil，表示从头开始）
+		cursorValues := initialCursorValues
+		isFirstBatch := true
+
+		for {
+			// 检查 context 是否已取消
+			if err := ctx.Err(); err != nil {
+				yield(cursorBatch[R]{}, err)
+				return
+			}
+
+			// 获取一批数据
+			batch, nextCursorValues, total, hasMore, err := fetchBatch(ctx, cursorValues, isFirstBatch)
+			if err != nil {
+				yield(cursorBatch[R]{}, err)
+				return
+			}
+
+			// 首批次时收集总数
+			currentFirst := isFirstBatch
+			if currentFirst && totalPtr != nil {
+				*totalPtr = total
+			}
+			isFirstBatch = false
+
+			// 当前批次返回 0 条记录，终止迭代
+			if len(batch) == 0 {
+				return
+			}
+
+			if !yield(cursorBatch[R]{
+				Items:            batch,
+				NextCursorValues: nextCursorValues,
+				Total:            total,
+				HasMore:          hasMore,
+				IsFirstBatch:     currentFirst,
+			}, nil) {
+				// 调用方通过 break 提前终止
+				return
+			}
+
+			// 单批次模式，获取完即终止
+			if singleBatch {
+				return
+			}
+
+			// 当前批次返回的记录数小于 batchSize，已到达数据末尾
+			if len(batch) < batchSize {
+				return
+			}
+
+			// 更新游标值（由各构建器在 fetchBatch 中自行提取）；
+			// 同时拦截 nil 与空切片 []any{}，避免下一轮退化为无游标条件导致死循环
+			if len(nextCursorValues) == 0 {
+				yield(cursorBatch[R]{}, ErrFetchBatchCursorMissing)
+				return
+			}
+			cursorValues = nextCursorValues
+		}
+	}
+}
+
+// buildCursorIterator 构建逐条产出的游标迭代器
+// 复用 buildCursorBatchIterator 的分批拉取与游标推进逻辑，将每批记录逐条 yield 给调用方
+// 参数:
+//
+//	ctx: 上下文
 //	batchSize: 每批次获取的数据条数
 //	initialCursorValues: 初始游标值（为 nil 时从数据集起始位置开始）
 //	singleBatch: 是否只获取单批次
@@ -103,60 +193,20 @@ func buildCursorIterator[R any](
 	fetchBatch cursorFetchBatch[R],
 	totalPtr *int64,
 ) iter.Seq2[*R, error] {
+	batchSeq := buildCursorBatchIterator[R](ctx, batchSize, initialCursorValues, singleBatch, fetchBatch, totalPtr)
 	return func(yield func(*R, error) bool) {
-		// 使用初始游标值（可能为 nil，表示从头开始）
-		cursorValues := initialCursorValues
-		isFirstBatch := true
-
-		for {
-			// 检查 context 是否已取消
-			if err := ctx.Err(); err != nil {
-				yield(nil, err)
-				return
-			}
-
-			// 获取一批数据
-			batch, nextCursorValues, total, _, err := fetchBatch(ctx, cursorValues, isFirstBatch)
+		for batch, err := range batchSeq {
 			if err != nil {
 				yield(nil, err)
 				return
 			}
-
-			// 首批次时收集总数
-			if isFirstBatch && totalPtr != nil {
-				*totalPtr = total
-			}
-			isFirstBatch = false
-
-			// 当前批次返回 0 条记录，终止迭代
-			if len(batch) == 0 {
-				return
-			}
-
 			// 逐条 yield
-			for _, item := range batch {
+			for _, item := range batch.Items {
 				if !yield(item, nil) {
 					// 调用方通过 break 提前终止
 					return
 				}
 			}
-
-			// 单批次模式，获取完即终止
-			if singleBatch {
-				return
-			}
-
-			// 当前批次返回的记录数小于 batchSize，已到达数据末尾
-			if len(batch) < batchSize {
-				return
-			}
-
-			// 更新游标值（由各构建器在 fetchBatch 中自行提取）
-			if nextCursorValues == nil {
-				yield(nil, ErrFetchBatchCursorMissing)
-				return
-			}
-			cursorValues = nextCursorValues
 		}
 	}
 }

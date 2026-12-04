@@ -1,6 +1,9 @@
 package core
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // QuerierMeta 查询元信息能力接口
 // 实现此接口的类型可提供查询元信息快照
@@ -39,4 +42,12 @@ func (m QueryMeta) QueryMode() string {
 		return "cursor"
 	}
 	return "list"
+}
+
+// CloneQueryMeta 返回 QueryMeta 中切片字段的防御性副本
+func CloneQueryMeta(meta QueryMeta) QueryMeta {
+	meta.Fields = slices.Clone(meta.Fields)
+	meta.CursorFields = slices.Clone(meta.CursorFields)
+	meta.CursorValues = slices.Clone(meta.CursorValues)
+	return meta
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/fantasticbin/QueryBuilder/v2/core"
@@ -171,11 +172,7 @@ type queryConfig struct {
 
 // clone 返回 queryConfig 的深拷贝
 func (c queryConfig) clone() queryConfig {
-	if c.fields != nil {
-		fields := make([]string, len(c.fields))
-		copy(fields, c.fields)
-		c.fields = fields
-	}
+	c.fields = slices.Clone(c.fields)
 	return c
 }
 
@@ -194,21 +191,9 @@ type cursorConfig struct {
 
 // clone 返回 cursorConfig 的深拷贝
 func (c cursorConfig) clone() cursorConfig {
-	if c.cursorFields != nil {
-		cursorFields := make([]string, len(c.cursorFields))
-		copy(cursorFields, c.cursorFields)
-		c.cursorFields = cursorFields
-	}
-	if c.cursorValues != nil {
-		cursorValues := make([]any, len(c.cursorValues))
-		copy(cursorValues, c.cursorValues)
-		c.cursorValues = cursorValues
-	}
-	if c.parsedCursorFields != nil {
-		parsed := make([]cursorSortField, len(c.parsedCursorFields))
-		copy(parsed, c.parsedCursorFields)
-		c.parsedCursorFields = parsed
-	}
+	c.cursorFields = slices.Clone(c.cursorFields)
+	c.cursorValues = slices.Clone(c.cursorValues)
+	c.parsedCursorFields = slices.Clone(c.parsedCursorFields)
 	c.cursorValueOverlay = nil
 	c.cursorValueOverlaySet = false
 	return c
@@ -223,11 +208,7 @@ type hookChain[R any] struct {
 
 // clone 返回 hookChain 的深拷贝
 func (c hookChain[R]) clone() hookChain[R] {
-	if c.middlewares != nil {
-		middlewares := make([]Middleware[R], len(c.middlewares))
-		copy(middlewares, c.middlewares)
-		c.middlewares = middlewares
-	}
+	c.middlewares = slices.Clone(c.middlewares)
 	return c
 }
 
@@ -274,7 +255,7 @@ func (b *builder[B, R]) setStartTime(t time.Time)        { b.startTime = t }
 // 中间件可通过 builder 参数直接调用此方法获取元数据
 // 切片字段返回副本，防止外部意外修改内部状态
 func (b *builder[B, R]) GetQueryMeta() core.QueryMeta {
-	meta := core.QueryMeta{
+	return core.CloneQueryMeta(core.QueryMeta{
 		DataSource:     b.dataSource,
 		Start:          b.start,
 		Limit:          b.limit,
@@ -285,20 +266,10 @@ func (b *builder[B, R]) GetQueryMeta() core.QueryMeta {
 		IsPageQuery:    b.isPageQuery,
 		IsPITQuery:     b.isPITQuery,
 		StartTime:      b.startTime,
-	}
-	if b.fields != nil {
-		meta.Fields = make([]string, len(b.fields))
-		copy(meta.Fields, b.fields)
-	}
-	if b.cursorFields != nil {
-		meta.CursorFields = make([]string, len(b.cursorFields))
-		copy(meta.CursorFields, b.cursorFields)
-	}
-	if cursorValues := b.metaCursorValues(); cursorValues != nil {
-		meta.CursorValues = make([]any, len(cursorValues))
-		copy(meta.CursorValues, cursorValues)
-	}
-	return meta
+		Fields:         b.fields,
+		CursorFields:   b.cursorFields,
+		CursorValues:   b.metaCursorValues(),
+	})
 }
 
 // metaCursorValues 返回写入 QueryMeta 的游标值。
@@ -315,13 +286,7 @@ func (b *builder[B, R]) metaCursorValues() []any {
 // 自定义 Querier 可实现同接口以接入批次级缓存隔离。
 func (b *builder[B, R]) OverlayCursorValues(values []any) {
 	b.cursorValueOverlaySet = true
-	if values == nil {
-		b.cursorValueOverlay = nil
-		return
-	}
-	overlay := make([]any, len(values))
-	copy(overlay, values)
-	b.cursorValueOverlay = overlay
+	b.cursorValueOverlay = slices.Clone(values)
 }
 
 // clearCursorValueOverlay 清除当前批次游标覆盖。
@@ -350,28 +315,26 @@ func (b *builder[B, R]) QueryList(ctx context.Context) (*core.ListResult[R], err
 	return listResultFromResult(result), nil
 }
 
-// QueryCursor 执行游标分页查询，返回迭代器（实现 Querier 接口）
+// QueryCursor 执行游标分页查询，返回逐条产出的迭代器（实现 Querier 接口）
+// 延迟初始化：仅在实际开始迭代时才进入游标查询模式、校验参数并触发钩子与查询，
+// 未迭代的返回值不会污染构建器状态；同一返回值也可安全地重复迭代。
 func (b *builder[B, R]) QueryCursor(ctx context.Context) iter.Seq2[*R, error] {
-	b.beginQueryMode(true, false)
-	if err := b.prepareAndValidate(); err != nil {
-		b.finishCursorQuery()
-		return func(yield func(*R, error) bool) {
-			yield(nil, err)
-		}
-	}
-
-	innerIter := newMiddlewareContext[R](b).executeCursorWithMiddlewares(
-		ctx,
-		func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
-			return b.selfRef.doCursorQuery(ctx, cursorValues, isFirstBatch, false)
-		},
-	)
-
 	return func(yield func(*R, error) bool) {
-		defer func() {
-			b.selfRef.cleanupCursorQuery(nil, nil)
-			b.finishCursorQuery()
-		}()
+		b.beginQueryMode(true, false)
+		defer b.finishCursorQuery()
+
+		if err := b.prepareAndValidate(); err != nil {
+			yield(nil, err)
+			return
+		}
+		defer b.selfRef.cleanupCursorQuery(nil, nil)
+
+		innerIter := newMiddlewareContext[R](b).executeCursorWithMiddlewares(
+			ctx,
+			func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
+				return b.selfRef.doCursorQuery(ctx, cursorValues, isFirstBatch, false)
+			},
+		)
 		for item, err := range innerIter {
 			if !yield(item, err) {
 				return

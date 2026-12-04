@@ -242,6 +242,48 @@ func recoverCursorError[R any](prefix string, seqPtr *iter.Seq2[*R, error]) {
 	}
 }
 
+// wrapCursorSeqWithRecover 为游标迭代器补充迭代期 panic 恢复与收尾回调：
+//   - 查询、中间件、钩子或自定义 Querier 迭代期间发生的 panic 会转为 error 通过 yield 返回；
+//   - 调用方循环体（yield）内部抛出的 panic 或 break 之后的清理 panic 不会吞掉，保持原样向上传播，
+//     同时严格遵守 Go rangefunc 协议（yield 返回 false 或 panic 后绝不再调用 yield）。
+func wrapCursorSeqWithRecover[T any](
+	prefix string,
+	seq iter.Seq2[*T, error],
+	onDone func(),
+) iter.Seq2[*T, error] {
+	return func(yield func(*T, error) bool) {
+		if onDone != nil {
+			defer onDone()
+		}
+		if seq == nil {
+			return
+		}
+
+		var inYield bool
+		var stopped bool
+		defer func() {
+			if r := recover(); r != nil {
+				if inYield || stopped {
+					panic(r)
+				}
+				inYield = true
+				yield(nil, util.PanicToError(prefix, r))
+				inYield = false
+			}
+		}()
+
+		for item, err := range seq {
+			inYield = true
+			cont := yield(item, err)
+			inYield = false
+			if !cont {
+				stopped = true
+				return
+			}
+		}
+	}
+}
+
 // Query 执行查询
 // 该方法会根据传入的 QueryOption 选项执行查询
 // 通过 DataSource 枚举值自动创建对应的专属查询构建器
@@ -267,15 +309,17 @@ func (l *List[R]) QueryCursor(
 	ctx context.Context,
 	opts ...QueryOption,
 ) (seq iter.Seq2[*R, error]) {
-	// 捕获 NewBuilder 等可能产生的 panic，转换为返回错误的迭代器
+	// 捕获 NewBuilder / Scope 等初始化阶段可能产生的 panic，转换为返回错误的迭代器
 	defer recoverCursorError[R]("query cursor panic recovered", &seq)
 
 	options := LoadQueryOptions(opts...)
 	querier, isolated := l.buildQuerier(options)
 	l.passQueryOption(querier, options, true, true)
-	seq = querier.QueryCursor(ctx)
+	rawSeq := querier.QueryCursor(ctx)
 	l.recordQueryMeta(querier, isolated)
-	return seq
+	return wrapCursorSeqWithRecover("query cursor panic recovered", rawSeq, func() {
+		l.recordQueryMeta(querier, isolated)
+	})
 }
 
 // QueryPage 执行单批次游标分页查询，返回结构化的分页结果
@@ -352,7 +396,7 @@ func (l *List[R]) Explain(ctx context.Context, opts ...QueryOption) (result stri
 func (l *List[R]) GetQueryMeta() core.QueryMeta {
 	l.metaMu.RLock()
 	if l.hasMetaSnapshot {
-		meta := cloneQueryMeta(l.metaSnapshot)
+		meta := core.CloneQueryMeta(l.metaSnapshot)
 		l.metaMu.RUnlock()
 		return meta
 	}
@@ -362,24 +406,4 @@ func (l *List[R]) GetQueryMeta() core.QueryMeta {
 		return querier.GetQueryMeta()
 	}
 	return core.QueryMeta{}
-}
-
-// cloneQueryMeta 返回 QueryMeta 中切片字段的防御性副本
-func cloneQueryMeta(meta core.QueryMeta) core.QueryMeta {
-	if meta.Fields != nil {
-		fields := make([]string, len(meta.Fields))
-		copy(fields, meta.Fields)
-		meta.Fields = fields
-	}
-	if meta.CursorFields != nil {
-		cursorFields := make([]string, len(meta.CursorFields))
-		copy(cursorFields, meta.CursorFields)
-		meta.CursorFields = cursorFields
-	}
-	if meta.CursorValues != nil {
-		cursorValues := make([]any, len(meta.CursorValues))
-		copy(cursorValues, meta.CursorValues)
-		meta.CursorValues = cursorValues
-	}
-	return meta
 }
