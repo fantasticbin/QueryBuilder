@@ -220,12 +220,11 @@ func (e *ElasticSearchBuilder[R]) Close() error {
 // QueryPageWithPIT 执行基于 PIT + search_after 的单批次分页查询
 // 该方法仅关注 ES 对接语义：接收/返回 pitID 与 cursorValues，便于业务层自行封装分页协议
 func (e *ElasticSearchBuilder[R]) QueryPageWithPIT(ctx context.Context) (*core.ESPITPageResult[R], error) {
-	e.builder.beginQueryMode(true, true)
-	e.builder.isPITQuery = true
-	defer func() {
-		e.builder.isPITQuery = false
-		e.builder.finishCursorQuery()
-	}()
+	if e.builder.flags.has(cursorCfgActive) {
+		return nil, ErrCursorAlreadyActive
+	}
+	e.builder.beginQueryMode(queryModePITCursor)
+	defer e.builder.finishCursorQuery()
 
 	if err := e.builder.prepareAndValidate(); err != nil {
 		return nil, err
@@ -678,6 +677,16 @@ func (e *ElasticSearchBuilder[R]) closePITWithErr(pitID string) error {
 	return err
 }
 
+// hasShardDocCursorField 判断游标排序字段中是否包含仅在 PIT 上下文有效的 _shard_doc
+func (e *ElasticSearchBuilder[R]) hasShardDocCursorField() bool {
+	for _, field := range e.builder.getParsedCursorFields() {
+		if field.Field == "_shard_doc" {
+			return true
+		}
+	}
+	return false
+}
+
 // doElasticCursorQuery 执行 ElasticSearch 游标分页的单批次查询
 // 使用 search_after API，将上一批最后一条文档的 sort values 作为下一批的 search_after 参数
 // isFirstBatch 为 true 时，若 needTotal 也为 true，则并行执行 Count 查询
@@ -718,7 +727,9 @@ func (e *ElasticSearchBuilder[R]) doElasticCursorQuery(
 		Query(searchQuery).
 		Size(querySize)
 
-	usePIT := forcePIT || !e.builder.needPagination
+	// _shard_doc 排序在 Elasticsearch 中仅支持 PIT 上下文（例如未显式指定游标字段时自动注入的默认 tiebreaker），
+	// 因此即便 needPagination=true（单批游标），只要包含 _shard_doc 也必须启用 PIT。
+	usePIT := forcePIT || !e.builder.needPagination || e.hasShardDocCursorField()
 	openedPITByThisCall := false
 
 	defer func() {

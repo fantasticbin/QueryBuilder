@@ -166,8 +166,8 @@ func (f *cursorFlags) set(flag cursorFlags)      { *f |= flag }
 // Cursor Pull 模式游标迭代器（纯状态机实现，无后台 goroutine/协程开销）。
 // 支持逐条拉取（Next + Item）与按批拉取（NextBatch + Batch），同时暴露 Total、CursorValues、Err 与 Close。
 // 调用方应在 OpenCursor 成功后立即使用 defer cur.Close() 确保提前退出时及时释放后端资源（如 ES PIT）。
-// 注意：Cursor 非并发安全，仅限单个 goroutine 顺序消费；同一构建器实例同一时刻仅允许存在一个活动游标
-// （通过 List.OpenCursor 打开时每次基于隔离副本，无此限制）。
+// 注意：Cursor 非并发安全，仅限单个 goroutine 顺序消费；同一构建器实例同一时刻仅允许存在一个活动游标，
+// 且活动游标结束/关闭前禁止复用该实例执行其他查询（通过 List.OpenCursor 打开时每次基于隔离副本，无此限制）。
 // 泛型参数:
 //
 //	R: 查询结果的实体类型
@@ -376,7 +376,9 @@ func (c *Cursor[R]) fetchNextBatch() (ok bool) {
 	if c.state >= cursorStateDone {
 		return false
 	}
-	c.lastCursorValues = nextCV
+	if len(nextCV) > 0 {
+		c.lastCursorValues = nextCV
+	}
 
 	switch {
 	case c.flags.has(cursorFlagSingleBatch) || len(batch) < c.batchSize:

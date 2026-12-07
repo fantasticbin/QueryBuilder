@@ -1491,6 +1491,88 @@ func TestFinishCursorQueryClearsAutoCursorFields(t *testing.T) {
 	}
 }
 
+func TestQueryModeMapping(t *testing.T) {
+	tests := []struct {
+		name     string
+		mode     queryMode
+		isCursor bool
+		isPage   bool
+		isPIT    bool
+		modeName string
+	}{
+		{name: "list", mode: queryModeList, isCursor: false, isPage: false, isPIT: false, modeName: "list"},
+		{name: "cursor", mode: queryModeCursor, isCursor: true, isPage: false, isPIT: false, modeName: "cursor"},
+		{name: "cursor_page", mode: queryModeCursorPage, isCursor: true, isPage: true, isPIT: false, modeName: "cursor_page"},
+		{name: "pit_cursor", mode: queryModePITCursor, isCursor: true, isPage: true, isPIT: true, modeName: "pit_cursor"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewGormBuilder[CursorTestEntity](core.NewDBProxyWithAdapters(core.NewGormAdapter(nil)))
+			b.beginQueryMode(tc.mode)
+			meta := b.GetQueryMeta()
+			if meta.IsCursorQuery != tc.isCursor || meta.IsPageQuery != tc.isPage || meta.IsPITQuery != tc.isPIT || meta.QueryMode() != tc.modeName {
+				t.Fatalf("mode %v => meta(cursor=%v,page=%v,pit=%v,mode=%q), want (%v,%v,%v,%q)",
+					tc.mode, meta.IsCursorQuery, meta.IsPageQuery, meta.IsPITQuery, meta.QueryMode(),
+					tc.isCursor, tc.isPage, tc.isPIT, tc.modeName)
+			}
+		})
+	}
+}
+
+func TestCloneResetsCursorRuntimeState(t *testing.T) {
+	t.Run("auto_cursor_fields_and_active_mode", func(t *testing.T) {
+		b := NewGormBuilder[CursorTestEntity](core.NewDBProxyWithAdapters(core.NewGormAdapter(nil)))
+		b.SetCursorValue(uint32(10))
+		b.flags.set(cursorCfgActive)
+		b.beginQueryMode(queryModePITCursor)
+		if err := b.ensureDefaultCursorField(); err != nil {
+			t.Fatalf("ensureDefaultCursorField: %v", err)
+		}
+		b.OverlayCursorValues([]any{uint32(99)})
+
+		cloned := b.Clone()
+		meta := cloned.GetQueryMeta()
+		if meta.IsCursorQuery || meta.IsPageQuery || meta.IsPITQuery {
+			t.Fatalf("cloned builder should reset queryMode, got cursor=%v page=%v pit=%v", meta.IsCursorQuery, meta.IsPageQuery, meta.IsPITQuery)
+		}
+		if cloned.builder.flags != 0 {
+			t.Fatalf("cloned builder should clear runtime flags, got %b", cloned.builder.flags)
+		}
+		if len(meta.CursorFields) != 0 || len(cloned.builder.parsedCursorFields) != 0 {
+			t.Fatalf("cloned builder should drop auto-injected cursor fields, got %v / %v", meta.CursorFields, cloned.builder.parsedCursorFields)
+		}
+		if len(meta.CursorValues) != 1 || meta.CursorValues[0] != uint32(10) {
+			t.Fatalf("cloned builder should keep configured cursor values, got %v", meta.CursorValues)
+		}
+
+		// 原 builder 的运行态不应被 Clone 破坏
+		origMeta := b.GetQueryMeta()
+		if !origMeta.IsCursorQuery || !origMeta.IsPageQuery || !origMeta.IsPITQuery {
+			t.Fatalf("original builder mode should remain intact, got %+v", origMeta)
+		}
+		if !b.builder.flags.has(cursorCfgActive) || !b.builder.flags.has(cursorCfgFieldsAuto) || !b.builder.flags.has(cursorCfgOverlaySet) {
+			t.Fatalf("original builder flags should remain intact, got %b", b.builder.flags)
+		}
+	})
+
+	t.Run("explicit_cursor_fields_preserved", func(t *testing.T) {
+		b := NewGormBuilder[CursorTestEntity](core.NewDBProxyWithAdapters(core.NewGormAdapter(nil)))
+		b.SetCursorField("-created_at", "id")
+		b.flags.set(cursorCfgActive)
+		b.beginQueryMode(queryModeCursor)
+
+		cloned := b.Clone()
+		meta := cloned.GetQueryMeta()
+		if meta.IsCursorQuery || cloned.builder.flags != 0 {
+			t.Fatalf("cloned builder should reset mode and flags, got meta=%+v flags=%b", meta, cloned.builder.flags)
+		}
+		if len(meta.CursorFields) != 2 || meta.CursorFields[0] != "-created_at" || meta.CursorFields[1] != "id" {
+			t.Fatalf("cloned builder should preserve explicit cursor fields, got %v", meta.CursorFields)
+		}
+	})
+}
+
 func TestResolveQueryTotalTreatsZeroAsExactCount(t *testing.T) {
 	if got := resolveQueryTotal(true, 3, 0); got != 0 {
 		t.Fatalf("needTotal with count 0 should stay 0, got %d", got)
@@ -2826,6 +2908,107 @@ func TestOpenCursor_ElasticSearchPITLifecycle(t *testing.T) {
 			t.Fatalf("second Close() must be idempotent nil, got %v", err)
 		}
 	})
+
+	t.Run("default_shard_doc_with_need_pagination_enables_pit", func(t *testing.T) {
+		var openCount, closeCount, searchCount int
+		httpClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_pit"):
+					openCount++
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"id":"pit-default-shard-doc"}`)),
+					}, nil
+				case r.Method == http.MethodDelete && r.URL.Path == "/_pit":
+					closeCount++
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"succeeded":true,"num_freed":1}`)),
+					}, nil
+				case strings.HasSuffix(r.URL.Path, "/_count"):
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"count":2}`)),
+					}, nil
+				case strings.HasSuffix(r.URL.Path, "/_search"):
+					searchCount++
+					bodyBytes, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Fatalf("read search body: %v", err)
+					}
+					bodyStr := string(bodyBytes)
+					// 模拟真实 ES 语义：含 _shard_doc 排序时必须在 PIT 上下文中查询，不能直接搜索引
+					if !strings.Contains(bodyStr, `"_shard_doc"`) {
+						t.Fatalf("expected auto-injected _shard_doc sort, got body: %s", bodyStr)
+					}
+					if !strings.Contains(bodyStr, `"pit"`) || r.URL.Path != "/_search" {
+						return &http.Response{
+							StatusCode: http.StatusBadRequest,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"parsing_exception","reason":"[_shard_doc] sort is only supported when searching with a point in time"},"status":400}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(strings.NewReader(`{
+							"pit_id": "pit-default-shard-doc",
+							"hits": {
+								"total": {"value": 2, "relation": "eq"},
+								"hits": [
+									{"_source": {"id": 1, "name": "A"}, "sort": [0]},
+									{"_source": {"id": 2, "name": "B"}, "sort": [1]}
+								]
+							}
+						}`)),
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				}
+			}),
+		}
+		client, err := elastic.NewSimpleClient(
+			elastic.SetURL("http://es.local"),
+			elastic.SetHttpClient(httpClient),
+		)
+		if err != nil {
+			t.Fatalf("create simple elastic client: %v", err)
+		}
+
+		// 不显式调用 SetCursorField，且沿用默认 NeedPagination=true
+		b := NewElasticSearchBuilder[CursorTestEntity](
+			NewDBProxyWithAdapters(NewElasticSearchAdapter(client)),
+			"users",
+		)
+		b.SetLimit(2)
+
+		cur, err := b.OpenCursor(context.Background())
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur.Close() }()
+
+		var ids []uint32
+		for cur.Next() {
+			ids = append(ids, cur.Item().ID)
+		}
+		if err := cur.Err(); err != nil {
+			t.Fatalf("unexpected cursor error: %v", err)
+		}
+		if !reflect.DeepEqual(ids, []uint32{1, 2}) {
+			t.Fatalf("expected [1 2], got %v", ids)
+		}
+		if openCount != 1 || searchCount != 1 || closeCount != 1 || b.cursorPitID != "" {
+			t.Fatalf("expected PIT lifecycle open=1 search=1 close=1 pit='', got open=%d search=%d close=%d pit=%q", openCount, searchCount, closeCount, b.cursorPitID)
+		}
+	})
 }
 
 func TestListOpenCursor(t *testing.T) {
@@ -2999,6 +3182,32 @@ func TestOpenCursor_SingleActiveCursorPerBuilder(t *testing.T) {
 		t.Fatalf("expected nested QueryCursor ErrCursorAlreadyActive, got %v", nestedErr)
 	}
 
+	// 同一 builder 交错执行 QueryList / QueryPage 同样返回 ErrCursorAlreadyActive，不破坏 cur1
+	if res, err := b.QueryList(ctx); res != nil || !errors.Is(err, ErrCursorAlreadyActive) {
+		t.Fatalf("expected QueryList ErrCursorAlreadyActive, got res=%v err=%v", res, err)
+	}
+	if res, err := b.QueryPage(ctx); res != nil || !errors.Is(err, ErrCursorAlreadyActive) {
+		t.Fatalf("expected QueryPage ErrCursorAlreadyActive, got res=%v err=%v", res, err)
+	}
+
+	// ES 构建器在活动游标期间同样拦截 QueryPageWithPIT
+	esClient, err := elastic.NewSimpleClient(elastic.SetURL("http://es.local"))
+	if err != nil {
+		t.Fatalf("create simple elastic client: %v", err)
+	}
+	esb := NewElasticSearchBuilder[CursorTestEntity](
+		NewDBProxyWithAdapters(NewElasticSearchAdapter(esClient)),
+		"users",
+	)
+	esCur, err := esb.OpenCursor(ctx)
+	if err != nil {
+		t.Fatalf("es OpenCursor error: %v", err)
+	}
+	if res, err := esb.QueryPageWithPIT(ctx); res != nil || !errors.Is(err, ErrCursorAlreadyActive) {
+		t.Fatalf("expected QueryPageWithPIT ErrCursorAlreadyActive, got res=%v err=%v", res, err)
+	}
+	_ = esCur.Close()
+
 	// 克隆出的副本不继承活动标记，可以独立打开游标
 	clonedCur, err := b.Clone().OpenCursor(ctx)
 	if err != nil {
@@ -3033,6 +3242,42 @@ func TestOpenCursor_SingleActiveCursorPerBuilder(t *testing.T) {
 		t.Fatalf("reopen after Close unexpected error: %v", err)
 	}
 	_ = cur4.Close()
+}
+
+func TestOpenCursor_PreservesLastCursorValuesWhenTrailingBatchHasNoCursor(t *testing.T) {
+	ctx := context.Background()
+	call := 0
+	cur := newTestCursor[CursorTestEntity](
+		ctx,
+		2,
+		[]any{uint32(10)},
+		false,
+		false,
+		func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+			call++
+			if call == 1 {
+				return []*CursorTestEntity{{ID: 11}, {ID: 12}}, []any{uint32(12)}, 0, true, nil
+			}
+			// 尾批返回有效记录但未携带 nextCursorValues（例如 ES lastHit.Sort == nil）
+			return []*CursorTestEntity{{ID: 13}}, nil, 0, false, nil
+		},
+	)
+	defer func() { _ = cur.Close() }()
+
+	var ids []uint32
+	for cur.Next() {
+		ids = append(ids, cur.Item().ID)
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(ids, []uint32{11, 12, 13}) {
+		t.Fatalf("expected [11 12 13], got %v", ids)
+	}
+	// 尾批缺少游标值时应保留上一批的有效游标值 [12]，不被覆盖为 nil
+	if got := cur.CursorValues(); !reflect.DeepEqual(got, []any{uint32(12)}) {
+		t.Fatalf("expected preserved CursorValues [12], got %v", got)
+	}
 }
 
 type closableOpenCursorStub struct {

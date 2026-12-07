@@ -46,8 +46,8 @@ var (
 	ErrFetchBatchCursorMissing = errors.New("fetchBatch must return nextCursorValues when batch is not empty")
 	// ErrCursorOpenerNotSupported 自定义 Querier 未实现 CursorOpener 扩展接口
 	ErrCursorOpenerNotSupported = errors.New("querier does not implement CursorOpener")
-	// ErrCursorAlreadyActive 同一构建器实例已存在未关闭的活动游标
-	ErrCursorAlreadyActive = errors.New("builder already has an active cursor; close it before opening another")
+	// ErrCursorAlreadyActive 同一构建器实例已存在未关闭的活动游标，禁止重复打开或交错执行其他查询
+	ErrCursorAlreadyActive = errors.New("builder already has an active cursor; close it before opening another or running other queries")
 	// ErrInvalidField 字段投影名不是安全的标识符或点分路径
 	ErrInvalidField = errors.New("invalid field name")
 )
@@ -181,28 +181,56 @@ func (c queryConfig) clone() queryConfig {
 	return c
 }
 
-// cursorConfig 游标配置
+// queryMode 表示构建器当前的查询执行模式（互斥，零值为普通列表查询）
+type queryMode uint8
+
+const (
+	queryModeList       queryMode = iota // 普通列表查询（QueryList）
+	queryModeCursor                      // 游标迭代查询（OpenCursor / QueryCursor）
+	queryModeCursorPage                  // 单批次游标分页查询（QueryPage）
+	queryModePITCursor                   // Elasticsearch PIT + search_after 分页（QueryPageWithPIT）
+)
+
+func (m queryMode) isCursor() bool { return m != queryModeList }
+func (m queryMode) isPage() bool   { return m == queryModeCursorPage || m == queryModePITCursor }
+func (m queryMode) isPIT() bool    { return m == queryModePITCursor }
+
+// cursorConfigFlags 表示游标执行期的独立临时标记
+type cursorConfigFlags uint8
+
+const (
+	cursorCfgOverlaySet cursorConfigFlags = 1 << iota // 已设置当前批次游标覆盖（区分覆盖为 nil 与未覆盖）
+	cursorCfgFieldsAuto                               // cursorFields 由 ensureDefaultCursorField 自动注入
+	cursorCfgActive                                   // 存在尚未结束/关闭的活动 Pull 游标
+)
+
+func (f *cursorConfigFlags) has(flag cursorConfigFlags) bool { return *f&flag != 0 }
+func (f *cursorConfigFlags) set(flag cursorConfigFlags)      { *f |= flag }
+func (f *cursorConfigFlags) clear(flag cursorConfigFlags)    { *f &^= flag }
+
+// cursorConfig 游标配置与运行期状态
 type cursorConfig struct {
-	cursorFields          []string          // 游标分页排序字段列表
-	parsedCursorFields    []cursorSortField // 解析后的游标字段与方向缓存
-	cursorValues          []any             // 游标初始值（外部传入，用于断点续查/App分页场景）
-	cursorValueOverlay    []any             // QueryCursor 当前批次游标，仅影响 GetQueryMeta
-	isCursorQuery         bool              // 是否为游标查询模式
-	isPageQuery           bool              // 是否为单批次分页查询模式（QueryPage / QueryPageWithPIT）
-	isPITQuery            bool              // 是否为 Elasticsearch PIT + search_after 查询模式
-	cursorValueOverlaySet bool              // 是否已设置当前批次游标覆盖
-	cursorFieldsAuto      bool              // 游标字段是否由 ensureDefaultCursorField 自动注入
-	cursorActive          bool              // 是否存在尚未结束/关闭的活动 Pull 游标
+	cursorFields       []string          // 游标分页排序字段列表
+	parsedCursorFields []cursorSortField // 解析后的游标字段与方向缓存
+	cursorValues       []any             // 游标初始值（外部传入，用于断点续查/App分页场景）
+	cursorValueOverlay []any             // QueryCursor 当前批次游标，仅影响 GetQueryMeta
+	mode               queryMode         // 当前查询执行模式
+	flags              cursorConfigFlags // 运行期临时标记位
 }
 
-// clone 返回 cursorConfig 的深拷贝
+// clone 返回 cursorConfig 的深拷贝，并清理所有运行期临时状态
 func (c cursorConfig) clone() cursorConfig {
-	c.cursorFields = slices.Clone(c.cursorFields)
+	if c.flags.has(cursorCfgFieldsAuto) {
+		c.cursorFields = nil
+		c.parsedCursorFields = nil
+	} else {
+		c.cursorFields = slices.Clone(c.cursorFields)
+		c.parsedCursorFields = slices.Clone(c.parsedCursorFields)
+	}
 	c.cursorValues = slices.Clone(c.cursorValues)
-	c.parsedCursorFields = slices.Clone(c.parsedCursorFields)
 	c.cursorValueOverlay = nil
-	c.cursorValueOverlaySet = false
-	c.cursorActive = false
+	c.mode = queryModeList
+	c.flags = 0
 	return c
 }
 
@@ -269,9 +297,9 @@ func (b *builder[B, R]) GetQueryMeta() core.QueryMeta {
 		NeedTotal:      b.needTotal,
 		TotalLimit:     b.totalLimit,
 		NeedPagination: b.needPagination,
-		IsCursorQuery:  b.isCursorQuery,
-		IsPageQuery:    b.isPageQuery,
-		IsPITQuery:     b.isPITQuery,
+		IsCursorQuery:  b.mode.isCursor(),
+		IsPageQuery:    b.mode.isPage(),
+		IsPITQuery:     b.mode.isPIT(),
 		StartTime:      b.startTime,
 		Fields:         b.fields,
 		CursorFields:   b.cursorFields,
@@ -282,7 +310,7 @@ func (b *builder[B, R]) GetQueryMeta() core.QueryMeta {
 // metaCursorValues 返回写入 QueryMeta 的游标值。
 // QueryCursor 分批执行时优先使用当前批次覆盖值，以便缓存键按页隔离。
 func (b *builder[B, R]) metaCursorValues() []any {
-	if b.cursorValueOverlaySet {
+	if b.flags.has(cursorCfgOverlaySet) {
 		return b.cursorValueOverlay
 	}
 	return b.cursorValues
@@ -292,19 +320,22 @@ func (b *builder[B, R]) metaCursorValues() []any {
 // 该方法实现 CursorValueOverlayer 接口，通常由 QueryCursor 中间件链在每批执行前调用；
 // 自定义 Querier 可实现同接口以接入批次级缓存隔离。
 func (b *builder[B, R]) OverlayCursorValues(values []any) {
-	b.cursorValueOverlaySet = true
+	b.flags.set(cursorCfgOverlaySet)
 	b.cursorValueOverlay = slices.Clone(values)
 }
 
 // clearCursorValueOverlay 清除当前批次游标覆盖。
 func (b *builder[B, R]) clearCursorValueOverlay() {
 	b.cursorValueOverlay = nil
-	b.cursorValueOverlaySet = false
+	b.flags.clear(cursorCfgOverlaySet)
 }
 
 // QueryList 执行查询列表操作，封装列表查询的通用生命周期
 func (b *builder[B, R]) QueryList(ctx context.Context) (*core.ListResult[R], error) {
-	b.beginQueryMode(false, false)
+	if b.flags.has(cursorCfgActive) {
+		return nil, ErrCursorAlreadyActive
+	}
+	b.beginQueryMode(queryModeList)
 	if err := b.prepareAndValidate(); err != nil {
 		return nil, err
 	}
@@ -324,20 +355,21 @@ func (b *builder[B, R]) QueryList(ctx context.Context) (*core.ListResult[R], err
 
 // OpenCursor 打开 Pull 模式游标迭代器（实现 CursorOpener 接口）
 // 在打开阶段完成游标模式标记、参数校验与 BeforeQueryHook 执行，首批次数据延迟到首次 Next/NextBatch 时拉取；
-// 每个构建器实例同一时刻仅允许一个活动游标（重复打开返回 ErrCursorAlreadyActive），
+// 每个构建器实例同一时刻仅允许一个活动游标，且迭代结束或 Close() 前禁止在同一实例上重复打开游标或交错执行
+// QueryList / QueryPage / QueryPageWithPIT（均会返回 ErrCursorAlreadyActive）；
 // 调用方应使用 defer cur.Close() 确保提前退出时及时释放后端资源（如 ES PIT）并恢复构建器状态；
-// 如需交错消费多个游标，请为每个游标使用独立构建器实例或通过 List.OpenCursor 打开。
+// 如需交错消费多个游标或并发查询，请为每个查询使用独立构建器实例、Clone() 副本或通过 List 调用。
 func (b *builder[B, R]) OpenCursor(ctx context.Context) (cur *Cursor[R], err error) {
-	if b.cursorActive {
+	if b.flags.has(cursorCfgActive) {
 		return nil, ErrCursorAlreadyActive
 	}
-	b.cursorActive = true
-	b.beginQueryMode(true, false)
+	b.flags.set(cursorCfgActive)
+	b.beginQueryMode(queryModeCursor)
 	committed := false
 	defer func() {
 		if !committed {
 			b.finishCursorQuery()
-			b.cursorActive = false
+			b.flags.clear(cursorCfgActive)
 		}
 	}()
 
@@ -353,7 +385,7 @@ func (b *builder[B, R]) OpenCursor(ctx context.Context) (cur *Cursor[R], err err
 		func() error {
 			defer func() {
 				b.finishCursorQuery()
-				b.cursorActive = false
+				b.flags.clear(cursorCfgActive)
 			}()
 			var closeErr error
 			if closer, ok := any(b.selfRef).(io.Closer); ok {
@@ -392,7 +424,10 @@ func (b *builder[B, R]) QueryCursor(ctx context.Context) iter.Seq2[*R, error] {
 
 // QueryPage 执行单批次游标分页查询，返回结构化的分页结果（实现 Querier 接口）
 func (b *builder[B, R]) QueryPage(ctx context.Context) (*core.CursorPageResult[R], error) {
-	b.beginQueryMode(true, true)
+	if b.flags.has(cursorCfgActive) {
+		return nil, ErrCursorAlreadyActive
+	}
+	b.beginQueryMode(queryModeCursorPage)
 	defer b.finishCursorQuery()
 	if err := b.prepareAndValidate(); err != nil {
 		return nil, err
@@ -433,7 +468,7 @@ func (b *builder[B, R]) prepareAndValidate() error {
 	if err := validateFieldNames(b.fields); err != nil {
 		return err
 	}
-	if b.isCursorQuery {
+	if b.mode.isCursor() {
 		if err := b.ensureDefaultCursorField(); err != nil {
 			return err
 		}
@@ -594,7 +629,7 @@ func (b *builder[B, R]) SetAfterQueryHook(hook AfterQueryHook[R]) B {
 
 // SetCursorField 设置游标分页排序字段（支持多字段）
 func (b *builder[B, R]) SetCursorField(fields ...string) B {
-	b.cursorFieldsAuto = false
+	b.flags.clear(cursorCfgFieldsAuto)
 	b.cursorFields = fields
 	b.parsedCursorFields = parseCursorSortFields(fields)
 	return b.selfRef
@@ -609,21 +644,19 @@ func (b *builder[B, R]) SetCursorValue(values ...any) B {
 	return b.selfRef
 }
 
-// beginQueryMode 标记当前执行入口是否为游标查询及是否为单批次分页查询
-func (b *builder[B, R]) beginQueryMode(isCursorQuery, isPageQuery bool) {
-	b.isCursorQuery = isCursorQuery
-	b.isPageQuery = isPageQuery
+// beginQueryMode 设置当前执行入口的查询模式
+func (b *builder[B, R]) beginQueryMode(mode queryMode) {
+	b.mode = mode
 }
 
 // finishCursorQuery 结束游标查询模式，避免复用 builder 时污染后续普通查询
 func (b *builder[B, R]) finishCursorQuery() {
-	b.isCursorQuery = false
-	b.isPageQuery = false
+	b.mode = queryModeList
 	b.clearCursorValueOverlay()
-	if b.cursorFieldsAuto {
+	if b.flags.has(cursorCfgFieldsAuto) {
 		b.cursorFields = nil
 		b.parsedCursorFields = nil
-		b.cursorFieldsAuto = false
+		b.flags.clear(cursorCfgFieldsAuto)
 	}
 }
 
@@ -641,7 +674,7 @@ func (b *builder[B, R]) ensureDefaultCursorField() error {
 		b.cursorFields = []string{"_shard_doc"}
 	}
 	b.parsedCursorFields = parseCursorSortFields(b.cursorFields)
-	b.cursorFieldsAuto = true
+	b.flags.set(cursorCfgFieldsAuto)
 	return nil
 }
 
