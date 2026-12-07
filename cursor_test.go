@@ -6,6 +6,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -23,8 +24,34 @@ type CursorTestEntity struct {
 	CreatedAt int64  `json:"created_at" bson:"created_at" gorm:"column:created_at"`
 }
 
-// TestBuildCursorIterator_NormalIteration 测试正常分批遍历
-func TestBuildCursorIterator_NormalIteration(t *testing.T) {
+func newTestCursor[R any](
+	ctx context.Context,
+	batchSize int,
+	initialCursorValues []any,
+	singleBatch bool,
+	needTotal bool,
+	fetchBatch cursorFetchBatch[R],
+) *Cursor[R] {
+	var flags cursorFlags
+	if singleBatch {
+		flags.set(cursorFlagSingleBatch)
+	}
+	if needTotal {
+		flags.set(cursorFlagNeedTotal)
+	}
+	return &Cursor[R]{
+		ctx:              ctx,
+		batchSize:        batchSize,
+		flags:            flags,
+		nextCursor:       initialCursorValues,
+		lastCursorValues: initialCursorValues,
+		idx:              -1,
+		fetchBatch:       fetchBatch,
+	}
+}
+
+// TestCursor_NormalIteration 测试正常分批遍历
+func TestCursor_NormalIteration(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 2
 	callCount := 0
@@ -54,14 +81,15 @@ func TestBuildCursorIterator_NormalIteration(t *testing.T) {
 		}
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 3 {
@@ -72,22 +100,23 @@ func TestBuildCursorIterator_NormalIteration(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_EmptyFirstBatch 测试首批返回空数据
-func TestBuildCursorIterator_EmptyFirstBatch(t *testing.T) {
+// TestCursor_EmptyFirstBatch 测试首批返回空数据
+func TestCursor_EmptyFirstBatch(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 10
 	fetchBatch := func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 		return []*CursorTestEntity{}, nil, 0, false, nil
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	count := 0
-	for _, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+	for cur.Next() {
 		count++
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if count != 0 {
@@ -95,8 +124,8 @@ func TestBuildCursorIterator_EmptyFirstBatch(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_ErrorHandling 测试查询错误处理
-func TestBuildCursorIterator_ErrorHandling(t *testing.T) {
+// TestCursor_ErrorHandling 测试查询错误处理及 Close 不清除已记录错误
+func TestCursor_ErrorHandling(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 10
 	expectedErr := errors.New("database connection failed")
@@ -104,16 +133,16 @@ func TestBuildCursorIterator_ErrorHandling(t *testing.T) {
 		return nil, nil, 0, false, expectedErr
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
-
-	var gotErr error
-	for _, err := range seq {
-		if err != nil {
-			gotErr = err
-			break
-		}
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	if cur.Next() {
+		t.Fatal("expected Next()=false on fetch error")
 	}
 
+	if err := cur.Close(); err != nil {
+		t.Fatalf("unexpected Close error: %v", err)
+	}
+	// Close 不会清除已记录的迭代错误
+	gotErr := cur.Err()
 	if gotErr == nil {
 		t.Error("expected error, got nil")
 	}
@@ -122,8 +151,8 @@ func TestBuildCursorIterator_ErrorHandling(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_BreakEarlyTermination 测试 break 提前终止
-func TestBuildCursorIterator_BreakEarlyTermination(t *testing.T) {
+// TestCursor_BreakEarlyTermination 测试提前退出并 Close 不会拉取下一批
+func TestCursor_BreakEarlyTermination(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 10
 	callCount := 0
@@ -138,17 +167,18 @@ func TestBuildCursorIterator_BreakEarlyTermination(t *testing.T) {
 		return items, []any{lastID}, 0, false, nil
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	count := 0
-	for _, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+	for cur.Next() {
 		count++
 		if count >= 3 {
 			break // 只取 3 条就终止
 		}
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if count != 3 {
@@ -160,8 +190,8 @@ func TestBuildCursorIterator_BreakEarlyTermination(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_ContextCancellation 测试 context 取消
-func TestBuildCursorIterator_ContextCancellation(t *testing.T) {
+// TestCursor_ContextCancellation 测试 context 取消
+func TestCursor_ContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -175,21 +205,18 @@ func TestBuildCursorIterator_ContextCancellation(t *testing.T) {
 		}, []any{uint32(callCount * 2)}, 0, false, nil
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	count := 0
-	var gotErr error
-	for _, err := range seq {
-		if err != nil {
-			gotErr = err
-			break
-		}
+	for cur.Next() {
 		count++
 		if count == 2 {
 			cancel() // 第一批遍历完后取消 context
 		}
 	}
 
+	gotErr := cur.Err()
 	if gotErr == nil {
 		t.Error("expected context cancellation error, got nil")
 	}
@@ -198,26 +225,24 @@ func TestBuildCursorIterator_ContextCancellation(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_NoCursorFields 测试未设置游标字段时，buildCursorIterator 正常返回空结果
-// 注意：cursorFields 的校验已统一在 executeCursorWithMiddlewares/executePageWithMiddlewares 入口处完成
-// buildCursorIterator 不再负责校验，调用方需确保 cursorFields 非空
-func TestBuildCursorIterator_NoCursorFields(t *testing.T) {
+// TestCursor_NoCursorFields 测试未设置游标字段时，Cursor 正常返回空结果
+// 注意：cursorFields 的校验已统一在 OpenCursor / QueryPage 入口处完成
+func TestCursor_NoCursorFields(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 10
 	fetchBatch := func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
-		// cursorFields 为空时，fetchBatch 仍会被调用（返回空数据即终止）
 		return nil, nil, 0, false, nil
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var count int
-	for _, err := range seq {
-		if err != nil {
-			t.Errorf("unexpected error: %v", err)
-			break
-		}
+	for cur.Next() {
 		count++
+	}
+	if err := cur.Err(); err != nil {
+		t.Errorf("unexpected error: %v", err)
 	}
 
 	if count != 0 {
@@ -225,8 +250,8 @@ func TestBuildCursorIterator_NoCursorFields(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_MultiFieldCursor 测试多字段游标
-func TestBuildCursorIterator_MultiFieldCursor(t *testing.T) {
+// TestCursor_MultiFieldCursor 测试多字段游标
+func TestCursor_MultiFieldCursor(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 2
 	callCount := 0
@@ -261,14 +286,15 @@ func TestBuildCursorIterator_MultiFieldCursor(t *testing.T) {
 		}
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 3 {
@@ -276,8 +302,8 @@ func TestBuildCursorIterator_MultiFieldCursor(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_CustomNextCursorValues 测试自定义 nextCursorValues（ES 场景）
-func TestBuildCursorIterator_CustomNextCursorValues(t *testing.T) {
+// TestCursor_CustomNextCursorValues 测试自定义 nextCursorValues（ES 场景）
+func TestCursor_CustomNextCursorValues(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 2
 	callCount := 0
@@ -310,14 +336,15 @@ func TestBuildCursorIterator_CustomNextCursorValues(t *testing.T) {
 		}
 	}
 
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 3 {
@@ -379,8 +406,8 @@ func TestListQueryCursor_WithMockQuerier(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_WithInitialCursorValues 测试传入初始游标值（方案B 底层验证）
-func TestBuildCursorIterator_WithInitialCursorValues(t *testing.T) {
+// TestCursor_WithInitialCursorValues 测试传入初始游标值（方案B 底层验证）
+func TestCursor_WithInitialCursorValues(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 2
 	callCount := 0
@@ -412,14 +439,15 @@ func TestBuildCursorIterator_WithInitialCursorValues(t *testing.T) {
 	}
 
 	initialValues := []any{uint32(100)}
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, initialValues, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, initialValues, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 3 {
@@ -430,8 +458,8 @@ func TestBuildCursorIterator_WithInitialCursorValues(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_WithMultiFieldInitialValues 测试多字段初始游标值
-func TestBuildCursorIterator_WithMultiFieldInitialValues(t *testing.T) {
+// TestCursor_WithMultiFieldInitialValues 测试多字段初始游标值
+func TestCursor_WithMultiFieldInitialValues(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 2
 	callCount := 0
@@ -459,14 +487,15 @@ func TestBuildCursorIterator_WithMultiFieldInitialValues(t *testing.T) {
 	}
 
 	initialValues := []any{int64(500), uint32(10)}
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, initialValues, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, initialValues, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 1 {
@@ -624,8 +653,8 @@ func TestListQueryCursor_WithStartOption(t *testing.T) {
 	}
 }
 
-// TestBuildCursorIterator_NeedTotalViaPointer 测试 buildCursorIterator 通过 totalPtr 接收首批次总数
-func TestBuildCursorIterator_NeedTotalViaPointer(t *testing.T) {
+// TestCursor_NeedTotalCollectsFirstBatch 测试 Cursor 在 needTotal=true 时保留首批次总数
+func TestCursor_NeedTotalCollectsFirstBatch(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 2
 	callCount := 0
@@ -654,58 +683,60 @@ func TestBuildCursorIterator_NeedTotalViaPointer(t *testing.T) {
 		}
 	}
 
-	var total int64
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, &total)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, true, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 3 {
 		t.Errorf("expected 3 results, got %d", len(results))
 	}
-	// 验证 totalPtr 接收到了首批次返回的总数
-	if total != 100 {
-		t.Errorf("expected total=100, got %d", total)
+	// 验证 Total() 保留了首批次返回的总数
+	if cur.Total() != 100 {
+		t.Errorf("expected total=100, got %d", cur.Total())
 	}
 	if callCount != 2 {
 		t.Errorf("expected 2 batch calls, got %d", callCount)
 	}
 }
 
-// TestBuildCursorIterator_NeedTotalNilPointer 测试 totalPtr 为 nil 时不会 panic
-func TestBuildCursorIterator_NeedTotalNilPointer(t *testing.T) {
+// TestCursor_NeedTotalFalseReportsBatchLen 测试 needTotal=false 时返回当前批记录数
+func TestCursor_NeedTotalFalseReportsBatchLen(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 10
 	fetchBatch := func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
-		// 即使返回了 total，totalPtr 为 nil 也不应 panic
 		return []*CursorTestEntity{
 			{ID: 1, Name: "Alice"},
 		}, nil, 50, false, nil
 	}
 
-	// totalPtr 传 nil，不应 panic
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, nil)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, false, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	count := 0
-	for _, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+	for cur.Next() {
 		count++
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if count != 1 {
 		t.Errorf("expected 1 result, got %d", count)
 	}
+	if cur.Total() != 1 {
+		t.Errorf("expected Total()=1 when needTotal=false, got %d", cur.Total())
+	}
 }
 
-// TestBuildCursorIterator_SingleBatchMode 测试 singleBatch=true（needPagination=true）只获取单批次
-func TestBuildCursorIterator_SingleBatchMode(t *testing.T) {
+// TestCursor_SingleBatchMode 测试 singleBatch=true（needPagination=true）只获取单批次
+func TestCursor_SingleBatchMode(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 3
 	callCount := 0
@@ -719,16 +750,16 @@ func TestBuildCursorIterator_SingleBatchMode(t *testing.T) {
 		}, []any{uint32(3)}, 50, false, nil
 	}
 
-	var total int64
 	// singleBatch=true，即使返回满批数据也应在第一批后终止
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, true, fetchBatch, &total)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, true, true, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 3 {
@@ -739,14 +770,14 @@ func TestBuildCursorIterator_SingleBatchMode(t *testing.T) {
 		t.Errorf("expected 1 batch call in singleBatch mode, got %d", callCount)
 	}
 	// 验证 total 仍然被正确收集
-	if total != 50 {
-		t.Errorf("expected total=50, got %d", total)
+	if cur.Total() != 50 {
+		t.Errorf("expected total=50, got %d", cur.Total())
 	}
 }
 
-// TestBuildCursorIterator_SingleBatchWithNeedTotal 测试 singleBatch + needTotal 组合
+// TestCursor_SingleBatchWithNeedTotal 测试 singleBatch + needTotal 组合
 // 模拟 needPagination=true 场景下只取一页数据但仍需要总数
-func TestBuildCursorIterator_SingleBatchWithNeedTotal(t *testing.T) {
+func TestCursor_SingleBatchWithNeedTotal(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 2
 	fetchBatch := func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
@@ -759,27 +790,27 @@ func TestBuildCursorIterator_SingleBatchWithNeedTotal(t *testing.T) {
 		}, []any{int64(200), uint32(2)}, 999, false, nil
 	}
 
-	var total int64
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, true, fetchBatch, &total)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, true, true, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
 	var results []*CursorTestEntity
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		results = append(results, item)
+	for cur.Next() {
+		results = append(results, cur.Item())
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if len(results) != 2 {
 		t.Errorf("expected 2 results, got %d", len(results))
 	}
-	if total != 999 {
-		t.Errorf("expected total=999, got %d", total)
+	if cur.Total() != 999 {
+		t.Errorf("expected total=999, got %d", cur.Total())
 	}
 }
 
-// TestBuildCursorIterator_IsFirstBatchFlag 测试 isFirstBatch 标记在多批次中的正确传递
-func TestBuildCursorIterator_IsFirstBatchFlag(t *testing.T) {
+// TestCursor_IsFirstBatchFlag 测试 isFirstBatch 标记在多批次中的正确传递
+func TestCursor_IsFirstBatchFlag(t *testing.T) {
 	ctx := context.Background()
 	batchSize := 1
 	var firstBatchFlags []bool
@@ -795,13 +826,13 @@ func TestBuildCursorIterator_IsFirstBatchFlag(t *testing.T) {
 		return nil, nil, 0, false, nil // 第四次返回空，终止
 	}
 
-	var total int64
-	seq := buildCursorIterator[CursorTestEntity](ctx, batchSize, nil, false, fetchBatch, &total)
+	cur := newTestCursor[CursorTestEntity](ctx, batchSize, nil, false, true, fetchBatch)
+	defer func() { _ = cur.Close() }()
 
-	for _, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+	for cur.Next() {
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	// 验证 isFirstBatch 标记：第一次为 true，后续为 false
@@ -817,8 +848,8 @@ func TestBuildCursorIterator_IsFirstBatchFlag(t *testing.T) {
 		}
 	}
 	// 只有首批次的 total 被收集
-	if total != 42 {
-		t.Errorf("expected total=42 (from first batch), got %d", total)
+	if cur.Total() != 42 {
+		t.Errorf("expected total=42 (from first batch), got %d", cur.Total())
 	}
 }
 
@@ -1472,7 +1503,7 @@ func TestResolveQueryTotalTreatsZeroAsExactCount(t *testing.T) {
 	}
 }
 
-func TestExecuteCursorAfterHookIsPerBatch(t *testing.T) {
+func TestOpenCursorAfterHookIsPerBatch(t *testing.T) {
 	var hookSizes []int
 	stub := &cursorPipelineStub{
 		meta: core.QueryMeta{Limit: 2, NeedPagination: false, IsCursorQuery: true},
@@ -1487,19 +1518,20 @@ func TestExecuteCursorAfterHookIsPerBatch(t *testing.T) {
 		},
 	}
 
-	seq := mc.executeCursorWithMiddlewares(context.Background(), func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+	cur := mc.openCursor(context.Background(), func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 		if isFirstBatch {
 			return []*CursorTestEntity{{ID: 1}, {ID: 2}}, []any{uint32(2)}, 3, false, nil
 		}
 		return []*CursorTestEntity{{ID: 3}}, []any{uint32(3)}, 0, false, nil
-	})
+	}, nil)
+	defer func() { _ = cur.Close() }()
 
 	var n int
-	for _, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+	for cur.Next() {
 		n++
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if n != 3 {
 		t.Fatalf("expected 3 items, got %d", n)
@@ -1509,7 +1541,7 @@ func TestExecuteCursorAfterHookIsPerBatch(t *testing.T) {
 	}
 }
 
-func TestExecuteCursorAfterHookFiresOnceOnEmptyResult(t *testing.T) {
+func TestOpenCursorAfterHookFiresOnceOnEmptyResult(t *testing.T) {
 	var hookSizes []int
 	var hookErr error
 	stub := &cursorPipelineStub{
@@ -1526,13 +1558,15 @@ func TestExecuteCursorAfterHookFiresOnceOnEmptyResult(t *testing.T) {
 		},
 	}
 
-	seq := mc.executeCursorWithMiddlewares(context.Background(), func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+	cur := mc.openCursor(context.Background(), func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 		return nil, nil, 0, false, nil
-	})
-	for _, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
+	}, nil)
+	defer func() { _ = cur.Close() }()
+
+	for cur.Next() {
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if hookErr != nil {
 		t.Fatalf("expected nil hook error, got %v", hookErr)
@@ -1542,7 +1576,7 @@ func TestExecuteCursorAfterHookFiresOnceOnEmptyResult(t *testing.T) {
 	}
 }
 
-func TestExecuteCursorWithMiddlewaresRestoresCachedNextCursor(t *testing.T) {
+func TestOpenCursorWithMiddlewaresRestoresCachedNextCursor(t *testing.T) {
 	seen := make([][]any, 0, 2)
 	backendCalls := 0
 	stub := &cursorPipelineStub{
@@ -1569,7 +1603,7 @@ func TestExecuteCursorWithMiddlewaresRestoresCachedNextCursor(t *testing.T) {
 	}
 
 	mc := newMiddlewareContext[CursorTestEntity](stub)
-	seq := mc.executeCursorWithMiddlewares(context.Background(), func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+	cur := mc.openCursor(context.Background(), func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 		backendCalls++
 		if !isFirstBatch || cursorValues != nil {
 			t.Fatalf("backend should only run the first batch, cursor=%v first=%v", cursorValues, isFirstBatch)
@@ -1578,14 +1612,15 @@ func TestExecuteCursorWithMiddlewaresRestoresCachedNextCursor(t *testing.T) {
 			{ID: 1, Name: "Alice"},
 			{ID: 2, Name: "Bob"},
 		}, []any{uint32(2)}, 0, false, nil
-	})
+	}, nil)
+	defer func() { _ = cur.Close() }()
 
 	var names []string
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		names = append(names, item.Name)
+	for cur.Next() {
+		names = append(names, cur.Item().Name)
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 
 	if backendCalls != 1 {
@@ -1721,9 +1756,9 @@ func (s *bareCursorPipelineStub) QueryPage(context.Context) (*core.CursorPageRes
 }
 func (s *bareCursorPipelineStub) Explain(context.Context) (string, error) { return "", nil }
 
-// TestExecuteCursorSilentlyDegradesWithoutOverlay 验证自定义 Querier 未实现 CursorValueOverlayer 时，
-// QueryCursor 仍可正常迭代（静默降级），中间件观察到的 CursorValues 不随批次推进被注入。
-func TestExecuteCursorSilentlyDegradesWithoutOverlay(t *testing.T) {
+// TestOpenCursorSilentlyDegradesWithoutOverlay 验证自定义 Querier 未实现 CursorValueOverlayer 时，
+// OpenCursor 仍可正常迭代（静默降级），中间件观察到的 CursorValues 不随批次推进被注入。
+func TestOpenCursorSilentlyDegradesWithoutOverlay(t *testing.T) {
 	observed := make([][]any, 0, 2)
 	stub := &bareCursorPipelineStub{
 		meta: core.QueryMeta{
@@ -1741,20 +1776,21 @@ func TestExecuteCursorSilentlyDegradesWithoutOverlay(t *testing.T) {
 	}
 
 	mc := newMiddlewareContext[CursorTestEntity](stub)
-	seq := mc.executeCursorWithMiddlewares(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+	cur := mc.openCursor(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 		if !first {
 			return nil, nil, 0, false, nil // 第二批空，终止迭代
 		}
 		return []*CursorTestEntity{{ID: 1}, {ID: 2}}, []any{uint32(2)}, 0, false, nil
-	})
+	}, nil)
+	defer func() { _ = cur.Close() }()
 
 	seen := 0
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		_ = item
+	for cur.Next() {
+		_ = cur.Item()
 		seen++
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if seen != 2 {
 		t.Fatalf("expected 2 items, got %d", seen)
@@ -1769,10 +1805,10 @@ func TestExecuteCursorSilentlyDegradesWithoutOverlay(t *testing.T) {
 	}
 }
 
-// TestExecuteCursorPropagatesPreciseHasMore 验证 QueryCursor 批次的 CursorPageResult.HasMore
+// TestOpenCursorPropagatesPreciseHasMore 验证游标批次的 CursorPageResult.HasMore
 // 来自 cursorQueryFn 的精确 more，而非 len(batch)>=batchSize 启发式。
 // 构造恰好返回 batchSize 条但 more=false 的场景，区分新旧实现。
-func TestExecuteCursorPropagatesPreciseHasMore(t *testing.T) {
+func TestOpenCursorPropagatesPreciseHasMore(t *testing.T) {
 	var observedHasMore []bool
 	stub := &cursorPipelineStub{
 		meta: core.QueryMeta{
@@ -1794,19 +1830,20 @@ func TestExecuteCursorPropagatesPreciseHasMore(t *testing.T) {
 	}
 
 	mc := newMiddlewareContext[CursorTestEntity](stub)
-	seq := mc.executeCursorWithMiddlewares(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+	cur := mc.openCursor(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 		if !first {
 			return nil, nil, 0, false, nil // 第二批空，终止迭代
 		}
 		// 首批恰好返回 batchSize 条，但 more=false（无更多数据）
 		return []*CursorTestEntity{{ID: 1}, {ID: 2}}, []any{uint32(2)}, 0, false, nil
-	})
+	}, nil)
+	defer func() { _ = cur.Close() }()
 
-	for item, err := range seq {
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		_ = item
+	for cur.Next() {
+		_ = cur.Item()
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(observedHasMore) == 0 {
 		t.Fatal("middleware did not observe a result")
@@ -1816,14 +1853,15 @@ func TestExecuteCursorPropagatesPreciseHasMore(t *testing.T) {
 	}
 }
 
-// TestBuildCursorBatchIterator_EmptyNonNilNextCursorReturnsError 验证满批返回空切片 []any{} 时
-// 立即返回 ErrFetchBatchCursorMissing，避免下一批退化为无游标查询导致死循环。
-func TestBuildCursorBatchIterator_EmptyNonNilNextCursorReturnsError(t *testing.T) {
+// TestCursor_EmptyNonNilNextCursorReturnsError 验证满批返回空切片 []any{} 时
+// 消费完本批后立即返回 ErrFetchBatchCursorMissing，避免下一批退化为无游标查询导致死循环。
+func TestCursor_EmptyNonNilNextCursorReturnsError(t *testing.T) {
 	calls := 0
-	seq := buildCursorBatchIterator[CursorTestEntity](
+	cur := newTestCursor[CursorTestEntity](
 		context.Background(),
 		2,
 		nil,
+		false,
 		false,
 		func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 			calls++
@@ -1832,23 +1870,18 @@ func TestBuildCursorBatchIterator_EmptyNonNilNextCursorReturnsError(t *testing.T
 			}
 			return []*CursorTestEntity{{ID: 1}, {ID: 2}}, []any{}, 0, false, nil
 		},
-		nil,
 	)
+	defer func() { _ = cur.Close() }()
 
-	var gotBatches int
-	var gotErr error
-	for batch, err := range seq {
-		if err != nil {
-			gotErr = err
-			break
-		}
-		gotBatches += len(batch.Items)
+	var gotItems int
+	for cur.NextBatch() {
+		gotItems += len(cur.Batch())
 	}
-	if gotBatches != 2 {
-		t.Fatalf("expected first batch 2 items before error, got %d", gotBatches)
+	if gotItems != 2 {
+		t.Fatalf("expected first batch 2 items before error, got %d", gotItems)
 	}
-	if !errors.Is(gotErr, ErrFetchBatchCursorMissing) {
-		t.Fatalf("expected ErrFetchBatchCursorMissing, got %v", gotErr)
+	if !errors.Is(cur.Err(), ErrFetchBatchCursorMissing) {
+		t.Fatalf("expected ErrFetchBatchCursorMissing, got %v", cur.Err())
 	}
 }
 
@@ -1957,11 +1990,11 @@ func TestQueryCursor_SafeReiteration(t *testing.T) {
 	}
 }
 
-// TestExecuteCursorWithMiddlewares_NoMiddlewareFastPathAndAfterHookMetadata 验证无中间件快速路径下：
+// TestOpenCursor_NoMiddlewareFastPathAndAfterHookMetadata 验证无中间件快速路径下：
 // 1. 游标覆盖仍会按批写入 GetQueryMeta；
 // 2. AfterQueryHook 直接收到完整批次元数据（含 NextCursorValues / HasMore），且原地修改不污染下批游标；
-// 3. 提前 break 不会拉取下一批；4. 后续批次出错时 AfterQueryHook 能收到错误。
-func TestExecuteCursorWithMiddlewares_NoMiddlewareFastPathAndAfterHookMetadata(t *testing.T) {
+// 3. 后续批次出错时 AfterQueryHook 能收到错误。
+func TestOpenCursor_NoMiddlewareFastPathAndAfterHookMetadata(t *testing.T) {
 	t.Run("full_stream_and_defensive_hook_cursor", func(t *testing.T) {
 		var observedMetaCursors [][]any
 		var hookHasMore []bool
@@ -1986,20 +2019,21 @@ func TestExecuteCursorWithMiddlewares_NoMiddlewareFastPathAndAfterHookMetadata(t
 			},
 		}
 
-		seq := mc.executeCursorWithMiddlewares(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+		cur := mc.openCursor(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 			observedMetaCursors = append(observedMetaCursors, append([]any(nil), stub.GetQueryMeta().CursorValues...))
 			if first {
 				return []*CursorTestEntity{{ID: 1}, {ID: 2}}, []any{uint32(2)}, 5, true, nil
 			}
 			return []*CursorTestEntity{{ID: 3}}, []any{uint32(3)}, 0, false, nil
-		})
+		}, nil)
+		defer func() { _ = cur.Close() }()
 
 		var ids []uint32
-		for item, err := range seq {
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			ids = append(ids, item.ID)
+		for cur.Next() {
+			ids = append(ids, cur.Item().ID)
+		}
+		if err := cur.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
 		}
 		if len(ids) != 3 {
 			t.Fatalf("expected 3 items, got %v", ids)
@@ -2030,22 +2064,18 @@ func TestExecuteCursorWithMiddlewares_NoMiddlewareFastPathAndAfterHookMetadata(t
 			},
 		}
 
-		seq := mc.executeCursorWithMiddlewares(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+		cur := mc.openCursor(context.Background(), func(ctx context.Context, cv []any, first bool) ([]*CursorTestEntity, []any, int64, bool, error) {
 			if first {
 				return []*CursorTestEntity{{ID: 1}, {ID: 2}}, []any{uint32(2)}, 0, false, nil
 			}
 			return nil, nil, 0, false, boom
-		})
+		}, nil)
+		defer func() { _ = cur.Close() }()
 
-		var gotErr error
-		for _, err := range seq {
-			if err != nil {
-				gotErr = err
-				break
-			}
+		for cur.Next() {
 		}
-		if !errors.Is(gotErr, boom) {
-			t.Fatalf("expected error %v, got %v", boom, gotErr)
+		if !errors.Is(cur.Err(), boom) {
+			t.Fatalf("expected error %v, got %v", boom, cur.Err())
 		}
 		if len(hookErrs) != 2 || hookErrs[0] != nil || !errors.Is(hookErrs[1], boom) {
 			t.Fatalf("expected hook errors [nil boom], got %v", hookErrs)
@@ -2157,6 +2187,963 @@ func TestQueryCursor_EarlyBreakAndPullStopCloseElasticSearchPIT(t *testing.T) {
 		stop()
 		if *openCount != 1 || *closeCount != 1 || b.cursorPitID != "" {
 			t.Fatalf("expected iter.Pull2 stop() to close PIT, got open=%d close=%d pit=%q", *openCount, *closeCount, b.cursorPitID)
+		}
+	})
+}
+
+func TestOpenCursor_ItemIterationMetadataAndLifecycle(t *testing.T) {
+	ctx := context.Background()
+	var beforeCalls, afterCalls int
+	var seenCursors [][]any
+	var hookHasMore []bool
+
+	data := NewDBProxyWithAdapters(NewGormAdapter(&gorm.DB{}))
+	b := NewGormBuilder[CursorTestEntity](data)
+	b.SetLimit(2).
+		SetNeedPagination(false).
+		SetNeedTotal(true).
+		SetBeforeQueryHook(func(ctx context.Context) context.Context {
+			beforeCalls++
+			return ctx
+		}).
+		SetAfterQueryHook(func(ctx context.Context, result core.Result[CursorTestEntity], err error) {
+			if err != nil {
+				t.Fatalf("unexpected hook error: %v", err)
+			}
+			afterCalls++
+			hookHasMore = append(hookHasMore, result.GetHasMore())
+		}).
+		Use(func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+			meta := q.GetQueryMeta()
+			if !meta.IsCursorQuery || meta.IsPageQuery {
+				t.Fatalf("unexpected query mode during OpenCursor iteration: %+v", meta)
+			}
+			if len(meta.CursorFields) != 1 || meta.CursorFields[0] != "id" {
+				t.Fatalf("expected auto cursor field [id], got %v", meta.CursorFields)
+			}
+			seenCursors = append(seenCursors, append([]any(nil), meta.CursorValues...))
+			if len(meta.CursorValues) == 0 {
+				return &core.CursorPageResult[CursorTestEntity]{
+					Items:            []*CursorTestEntity{{ID: 1, Name: "A"}, {ID: 2, Name: "B"}},
+					Total:            3,
+					HasMore:          true,
+					NextCursorValues: []any{uint32(2)},
+				}, nil
+			}
+			return &core.CursorPageResult[CursorTestEntity]{
+				Items:            []*CursorTestEntity{{ID: 3, Name: "C"}},
+				Total:            0,
+				HasMore:          false,
+				NextCursorValues: []any{uint32(3)},
+			}, nil
+		})
+
+	cur, err := b.OpenCursor(ctx)
+	if err != nil {
+		t.Fatalf("OpenCursor unexpected error: %v", err)
+	}
+	defer func() {
+		if err := cur.Close(); err != nil {
+			t.Fatalf("Close unexpected error: %v", err)
+		}
+	}()
+
+	// 打开后尚未拉取首批次：BeforeQueryHook 已执行一次，尚未触发后端查询与 AfterQueryHook
+	if beforeCalls != 1 || afterCalls != 0 || len(seenCursors) != 0 {
+		t.Fatalf("unexpected eager state after OpenCursor: before=%d after=%d fetches=%d", beforeCalls, afterCalls, len(seenCursors))
+	}
+	if cur.Item() != nil || cur.Batch() != nil || cur.Total() != 0 || cur.CursorValues() != nil {
+		t.Fatalf("expected zero position before first Next, got item=%v batch=%v total=%d cv=%v", cur.Item(), cur.Batch(), cur.Total(), cur.CursorValues())
+	}
+
+	var ids []uint32
+	for cur.Next() {
+		item := cur.Item()
+		if item == nil {
+			t.Fatal("expected non-nil Item() while Next() is true")
+		}
+		if cur.Batch() != nil {
+			t.Fatal("expected Batch() to be nil when positioned by Next()")
+		}
+		if cur.Total() != 3 {
+			t.Fatalf("expected Total()=3 across all batches, got %d", cur.Total())
+		}
+		// 原地修改 CursorValues 返回值不应影响内部游标推进
+		cv := cur.CursorValues()
+		if len(cv) == 0 {
+			t.Fatal("expected non-empty CursorValues()")
+		}
+		cv[0] = uint32(999)
+		ids = append(ids, item.ID)
+	}
+	if err := cur.Err(); err != nil {
+		t.Fatalf("unexpected cursor error: %v", err)
+	}
+
+	if !reflect.DeepEqual(ids, []uint32{1, 2, 3}) {
+		t.Fatalf("expected ids [1 2 3], got %v", ids)
+	}
+	// 自然结束时即自动释放并还原构建器状态，同时保留 Total 与末批 CursorValues 供断点记录
+	if cur.Item() != nil || cur.Batch() != nil {
+		t.Fatal("expected Item() and Batch() to be nil after EOF")
+	}
+	if cur.Total() != 3 {
+		t.Fatalf("expected Total()=3 preserved after EOF, got %d", cur.Total())
+	}
+	if got := cur.CursorValues(); !reflect.DeepEqual(got, []any{uint32(3)}) {
+		t.Fatalf("expected high-water mark CursorValues=[3] after EOF, got %v", got)
+	}
+	if meta := b.GetQueryMeta(); meta.IsCursorQuery || len(meta.CursorFields) != 0 || meta.CursorValues != nil {
+		t.Fatalf("expected builder meta restored immediately at EOF, got %+v", meta)
+	}
+	if afterCalls != 2 || !reflect.DeepEqual(hookHasMore, []bool{true, false}) {
+		t.Fatalf("expected 2 AfterQueryHook calls with HasMore [true false], got calls=%d hasMore=%v", afterCalls, hookHasMore)
+	}
+	if len(seenCursors) != 2 || len(seenCursors[1]) != 1 || seenCursors[1][0] != uint32(2) {
+		t.Fatalf("expected cursor progression [[] [2]], got %v", seenCursors)
+	}
+
+	// EOF 后再次调用 Next/NextBatch 均直接返回 false 且不再触发查询
+	if cur.Next() || cur.NextBatch() {
+		t.Fatal("expected Next/NextBatch to return false after EOF")
+	}
+	if len(seenCursors) != 2 {
+		t.Fatalf("expected no extra fetches after EOF, got %d", len(seenCursors))
+	}
+	// Close 幂等
+	if err := cur.Close(); err != nil {
+		t.Fatalf("first Close unexpected error: %v", err)
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatalf("second Close unexpected error: %v", err)
+	}
+}
+
+func TestOpenCursor_BatchIterationAndMixedNextModes(t *testing.T) {
+	ctx := context.Background()
+	data := NewDBProxyWithAdapters(NewGormAdapter(&gorm.DB{}))
+
+	newBuilder := func() *GormBuilder[CursorTestEntity] {
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetCursorField("id").
+			SetLimit(3).
+			SetNeedPagination(false).
+			SetNeedTotal(true).
+			Use(func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+				if len(q.GetQueryMeta().CursorValues) == 0 {
+					return &core.CursorPageResult[CursorTestEntity]{
+						Items:            []*CursorTestEntity{{ID: 1}, {ID: 2}, {ID: 3}},
+						Total:            5,
+						NextCursorValues: []any{uint32(3)},
+					}, nil
+				}
+				return &core.CursorPageResult[CursorTestEntity]{
+					Items:            []*CursorTestEntity{{ID: 4}, {ID: 5}},
+					Total:            0,
+					NextCursorValues: []any{uint32(5)},
+				}, nil
+			})
+		return b
+	}
+
+	t.Run("pure_NextBatch", func(t *testing.T) {
+		cur, err := newBuilder().OpenCursor(ctx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur.Close() }()
+
+		var batchLens []int
+		var checkpoints []any
+		for cur.NextBatch() {
+			if cur.Item() != nil {
+				t.Fatal("expected Item() to be nil when positioned by NextBatch()")
+			}
+			batchLens = append(batchLens, len(cur.Batch()))
+			checkpoints = append(checkpoints, cur.CursorValues()[0])
+			if cur.Total() != 5 {
+				t.Fatalf("expected Total=5, got %d", cur.Total())
+			}
+		}
+		if err := cur.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(batchLens, []int{3, 2}) {
+			t.Fatalf("expected batch sizes [3 2], got %v", batchLens)
+		}
+		if !reflect.DeepEqual(checkpoints, []any{uint32(3), uint32(5)}) {
+			t.Fatalf("expected checkpoints [3 5], got %v", checkpoints)
+		}
+	})
+
+	t.Run("mixed_Next_then_NextBatch_then_Next_loses_no_items", func(t *testing.T) {
+		cur, err := newBuilder().OpenCursor(ctx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur.Close() }()
+
+		var got []uint32
+
+		// 逐条取第 1 条（ID=1），本批还剩 [2, 3]
+		if !cur.Next() || cur.Item().ID != 1 {
+			t.Fatalf("expected first Next() ID=1, got %v", cur.Item())
+		}
+		got = append(got, cur.Item().ID)
+
+		// 切到 NextBatch()：应先交出本批剩余 [2, 3]，不丢数据
+		if !cur.NextBatch() {
+			t.Fatal("expected NextBatch() to yield remaining tail of batch 1")
+		}
+		for _, item := range cur.Batch() {
+			got = append(got, item.ID)
+		}
+		if !reflect.DeepEqual(got, []uint32{1, 2, 3}) {
+			t.Fatalf("expected [1 2 3] after draining batch 1 tail, got %v", got)
+		}
+
+		// 再切回 Next()：自动拉取第 2 批 [4, 5]
+		for cur.Next() {
+			got = append(got, cur.Item().ID)
+		}
+		if err := cur.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !reflect.DeepEqual(got, []uint32{1, 2, 3, 4, 5}) {
+			t.Fatalf("expected complete [1 2 3 4 5], got %v", got)
+		}
+	})
+
+	t.Run("singleBatch_mode_stops_after_first_batch", func(t *testing.T) {
+		var fetches int
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetCursorField("id").
+			SetLimit(2).
+			SetNeedPagination(true).
+			Use(func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+				fetches++
+				return &core.CursorPageResult[CursorTestEntity]{
+					Items:            []*CursorTestEntity{{ID: 1}, {ID: 2}},
+					NextCursorValues: []any{uint32(2)},
+				}, nil
+			})
+
+		cur, err := b.OpenCursor(ctx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur.Close() }()
+
+		var count int
+		for cur.Next() {
+			count++
+		}
+		if err := cur.Err(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if count != 2 || fetches != 1 {
+			t.Fatalf("expected 2 items in 1 fetch, got count=%d fetches=%d", count, fetches)
+		}
+	})
+}
+
+func TestOpenCursor_TwoCursorLockstepMergeJoin(t *testing.T) {
+	ctx := context.Background()
+	data := NewDBProxyWithAdapters(NewGormAdapter(&gorm.DB{}))
+
+	makeCursor := func(pages [][]*CursorTestEntity) *Cursor[CursorTestEntity] {
+		idx := 0
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetCursorField("id").SetLimit(2).SetNeedPagination(false).Use(
+			func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+				if idx >= len(pages) {
+					return &core.CursorPageResult[CursorTestEntity]{}, nil
+				}
+				items := pages[idx]
+				idx++
+				var nextCV []any
+				if len(items) > 0 {
+					nextCV = []any{items[len(items)-1].ID}
+				}
+				return &core.CursorPageResult[CursorTestEntity]{
+					Items:            items,
+					NextCursorValues: nextCV,
+				}, nil
+			},
+		)
+		cur, err := b.OpenCursor(ctx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		return cur
+	}
+
+	curA := makeCursor([][]*CursorTestEntity{
+		{{ID: 1}, {ID: 3}},
+		{{ID: 5}},
+	})
+	defer func() { _ = curA.Close() }()
+
+	curB := makeCursor([][]*CursorTestEntity{
+		{{ID: 2}, {ID: 3}},
+		{{ID: 4}, {ID: 5}},
+	})
+	defer func() { _ = curB.Close() }()
+
+	// 双游标归并求交集（Push iter.Seq2 无法直接做到）
+	var common []uint32
+	hasA, hasB := curA.Next(), curB.Next()
+	for hasA && hasB {
+		idA, idB := curA.Item().ID, curB.Item().ID
+		switch {
+		case idA == idB:
+			common = append(common, idA)
+			hasA, hasB = curA.Next(), curB.Next()
+		case idA < idB:
+			hasA = curA.Next()
+		default:
+			hasB = curB.Next()
+		}
+	}
+	if err := errors.Join(curA.Err(), curB.Err()); err != nil {
+		t.Fatalf("unexpected merge error: %v", err)
+	}
+	if !reflect.DeepEqual(common, []uint32{3, 5}) {
+		t.Fatalf("expected intersection [3 5], got %v", common)
+	}
+}
+
+func TestOpenCursor_ValidationEmptyErrorsAndZeroSafety(t *testing.T) {
+	ctx := context.Background()
+	data := NewDBProxyWithAdapters(NewGormAdapter(&gorm.DB{}))
+
+	t.Run("validation_failure_cleans_builder_state", func(t *testing.T) {
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetCursorValue(uint32(1), uint32(2)) // 默认自动注入 1 个字段 id，与 2 个值不匹配
+
+		cur, err := b.OpenCursor(ctx)
+		if !errors.Is(err, ErrCursorMismatch) || cur != nil {
+			t.Fatalf("expected ErrCursorMismatch and nil cursor, got cur=%v err=%v", cur, err)
+		}
+		if meta := b.GetQueryMeta(); meta.IsCursorQuery || len(meta.CursorFields) != 0 {
+			t.Fatalf("validation failure must not leave dirty cursor state: %+v", meta)
+		}
+	})
+
+	t.Run("before_hook_panic_cleans_builder_state", func(t *testing.T) {
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetBeforeQueryHook(func(ctx context.Context) context.Context {
+			panic("before boom")
+		})
+
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			_, _ = b.OpenCursor(ctx)
+		}()
+		if caught != "before boom" {
+			t.Fatalf("expected panic before boom, got %v", caught)
+		}
+		if meta := b.GetQueryMeta(); meta.IsCursorQuery || len(meta.CursorFields) != 0 {
+			t.Fatalf("beforeHook panic must not leave dirty cursor state: %+v", meta)
+		}
+	})
+
+	t.Run("close_without_next_skips_after_hook_and_fetches", func(t *testing.T) {
+		var afterCalls, fetches int
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetCursorField("id").
+			SetAfterQueryHook(func(ctx context.Context, result core.Result[CursorTestEntity], err error) {
+				afterCalls++
+			}).
+			Use(func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+				fetches++
+				return &core.CursorPageResult[CursorTestEntity]{}, nil
+			})
+
+		cur, err := b.OpenCursor(ctx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatalf("Close error: %v", err)
+		}
+		if fetches != 0 || afterCalls != 0 {
+			t.Fatalf("expected 0 fetches and 0 afterHooks when closed immediately, got fetches=%d after=%d", fetches, afterCalls)
+		}
+		if cur.Next() || cur.NextBatch() {
+			t.Fatal("closed cursor must return false on Next/NextBatch")
+		}
+	})
+
+	t.Run("empty_result_fires_after_hook_once", func(t *testing.T) {
+		var afterCalls int
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetCursorField("id").
+			SetAfterQueryHook(func(ctx context.Context, result core.Result[CursorTestEntity], err error) {
+				if err != nil {
+					t.Fatalf("unexpected hook error: %v", err)
+				}
+				afterCalls++
+			}).
+			Use(func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+				return &core.CursorPageResult[CursorTestEntity]{}, nil
+			})
+
+		cur, err := b.OpenCursor(ctx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur.Close() }()
+
+		if cur.Next() {
+			t.Fatal("expected empty cursor Next()=false")
+		}
+		if cur.Err() != nil {
+			t.Fatalf("expected nil error on empty result, got %v", cur.Err())
+		}
+		if afterCalls != 1 {
+			t.Fatalf("expected 1 AfterQueryHook call on empty result, got %d", afterCalls)
+		}
+	})
+
+	t.Run("context_cancellation_and_missing_cursor_errors", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		b := NewGormBuilder[CursorTestEntity](data)
+		b.SetCursorField("id").SetLimit(2).SetNeedPagination(false).Use(
+			func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+				return &core.CursorPageResult[CursorTestEntity]{
+					Items:            []*CursorTestEntity{{ID: 1}, {ID: 2}},
+					NextCursorValues: []any{uint32(2)},
+				}, nil
+			},
+		)
+
+		cur, err := b.OpenCursor(cancelCtx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur.Close() }()
+
+		if !cur.Next() || !cur.Next() {
+			t.Fatal("expected 2 items in first batch")
+		}
+		cancel()
+		if cur.Next() {
+			t.Fatal("expected Next()=false after context cancel")
+		}
+		if !errors.Is(cur.Err(), context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", cur.Err())
+		}
+
+		// 满批未返回 nextCursorValues（空切片）时，消费完第一批后触发 ErrFetchBatchCursorMissing
+		b2 := NewGormBuilder[CursorTestEntity](data)
+		b2.SetCursorField("id").SetLimit(2).SetNeedPagination(false).Use(
+			func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+				return &core.CursorPageResult[CursorTestEntity]{
+					Items:            []*CursorTestEntity{{ID: 1}, {ID: 2}},
+					NextCursorValues: []any{},
+				}, nil
+			},
+		)
+		cur2, err := b2.OpenCursor(ctx)
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur2.Close() }()
+
+		var count int
+		for cur2.Next() {
+			count++
+		}
+		if count != 2 || !errors.Is(cur2.Err(), ErrFetchBatchCursorMissing) {
+			t.Fatalf("expected 2 items then ErrFetchBatchCursorMissing, got count=%d err=%v", count, cur2.Err())
+		}
+	})
+
+	t.Run("nil_and_zero_cursor_safe", func(t *testing.T) {
+		var nilCur *Cursor[CursorTestEntity]
+		if nilCur.Next() || nilCur.NextBatch() || nilCur.Item() != nil || nilCur.Batch() != nil ||
+			nilCur.Total() != 0 || nilCur.CursorValues() != nil || nilCur.Err() != nil || nilCur.Close() != nil {
+			t.Fatal("nil Cursor methods must be safe no-ops")
+		}
+
+		var zeroCur Cursor[CursorTestEntity]
+		if zeroCur.Next() || zeroCur.NextBatch() || zeroCur.Item() != nil || zeroCur.Batch() != nil ||
+			zeroCur.Total() != 0 || zeroCur.CursorValues() != nil || zeroCur.Err() != nil || zeroCur.Close() != nil {
+			t.Fatal("zero-value Cursor methods must be safe no-ops")
+		}
+	})
+}
+
+func TestOpenCursor_ElasticSearchPITLifecycle(t *testing.T) {
+	newMockES := func(t *testing.T, closeStatus int) (*ElasticSearchBuilder[CursorTestEntity], *int, *int) {
+		t.Helper()
+		var openCount, closeCount, searchCount int
+		httpClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_pit"):
+					openCount++
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"id":"pit-pull-1"}`)),
+					}, nil
+				case r.Method == http.MethodDelete && r.URL.Path == "/_pit":
+					closeCount++
+					body := `{"succeeded":true,"num_freed":1}`
+					if closeStatus != http.StatusOK {
+						body = `{"error":{"type":"resource_not_found_exception","reason":"pit close failed"},"status":500}`
+					}
+					return &http.Response{
+						StatusCode: closeStatus,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				case strings.HasSuffix(r.URL.Path, "/_count"):
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"count":3}`)),
+					}, nil
+				case strings.HasSuffix(r.URL.Path, "/_search"):
+					searchCount++
+					if searchCount == 1 {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/json"}},
+							Body: io.NopCloser(strings.NewReader(`{
+								"pit_id": "pit-pull-1",
+								"hits": {
+									"total": {"value": 3, "relation": "eq"},
+									"hits": [
+										{"_source": {"id": 1, "name": "A"}, "sort": [1, 0]},
+										{"_source": {"id": 2, "name": "B"}, "sort": [2, 1]}
+									]
+								}
+							}`)),
+						}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(strings.NewReader(`{
+							"pit_id": "pit-pull-1",
+							"hits": {
+								"total": {"value": 3, "relation": "eq"},
+								"hits": [
+									{"_source": {"id": 3, "name": "C"}, "sort": [3, 2]}
+								]
+							}
+						}`)),
+					}, nil
+				default:
+					return &http.Response{
+						StatusCode: http.StatusNotFound,
+						Body:       io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				}
+			}),
+		}
+		client, err := elastic.NewSimpleClient(
+			elastic.SetURL("http://es.local"),
+			elastic.SetHttpClient(httpClient),
+		)
+		if err != nil {
+			t.Fatalf("create simple elastic client: %v", err)
+		}
+		b := NewElasticSearchBuilder[CursorTestEntity](
+			NewDBProxyWithAdapters(NewElasticSearchAdapter(client)),
+			"users",
+		)
+		b.SetCursorField("id").SetLimit(2).SetNeedPagination(false)
+		return b, &openCount, &closeCount
+	}
+
+	t.Run("close_before_next_opens_no_pit", func(t *testing.T) {
+		b, openCount, closeCount := newMockES(t, http.StatusOK)
+		cur, err := b.OpenCursor(context.Background())
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatalf("Close error: %v", err)
+		}
+		if *openCount != 0 || *closeCount != 0 {
+			t.Fatalf("expected 0 open/close PIT when never pulled, got open=%d close=%d", *openCount, *closeCount)
+		}
+	})
+
+	t.Run("early_close_releases_pit", func(t *testing.T) {
+		b, openCount, closeCount := newMockES(t, http.StatusOK)
+		cur, err := b.OpenCursor(context.Background())
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		if !cur.Next() || cur.Item().ID != 1 {
+			t.Fatalf("expected first item ID 1, got %v", cur.Item())
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatalf("Close error: %v", err)
+		}
+		if *openCount != 1 || *closeCount != 1 || b.cursorPitID != "" {
+			t.Fatalf("expected 1 open and 1 close on early Close, got open=%d close=%d pit=%q", *openCount, *closeCount, b.cursorPitID)
+		}
+		if b.GetQueryMeta().IsCursorQuery {
+			t.Fatal("expected IsCursorQuery reset after Close")
+		}
+	})
+
+	t.Run("full_iteration_auto_releases_pit_and_close_reports_error", func(t *testing.T) {
+		b, openCount, closeCount := newMockES(t, http.StatusInternalServerError)
+		cur, err := b.OpenCursor(context.Background())
+		if err != nil {
+			t.Fatalf("OpenCursor error: %v", err)
+		}
+		var ids []uint32
+		for cur.Next() {
+			ids = append(ids, cur.Item().ID)
+		}
+		if cur.Err() != nil {
+			t.Fatalf("unexpected iteration err: %v", cur.Err())
+		}
+		if !reflect.DeepEqual(ids, []uint32{1, 2, 3}) {
+			t.Fatalf("expected [1 2 3], got %v", ids)
+		}
+		// 自然结束时即已自动关闭 PIT，不依赖调用方显式 Close
+		if *openCount != 1 || *closeCount != 1 || b.cursorPitID != "" {
+			t.Fatalf("expected auto-close PIT at EOF, got open=%d close=%d pit=%q", *openCount, *closeCount, b.cursorPitID)
+		}
+		// 显式 Close 返回底层关闭错误且不重复请求 DELETE /_pit
+		if err := cur.Close(); err == nil {
+			t.Fatal("expected Close() to surface PIT close error")
+		}
+		if *closeCount != 1 {
+			t.Fatalf("expected Close() not to call DELETE /_pit twice, got %d", *closeCount)
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatalf("second Close() must be idempotent nil, got %v", err)
+		}
+	})
+}
+
+func TestListOpenCursor(t *testing.T) {
+	ctx := context.Background()
+	data := NewDBProxyWithAdapters(NewGormAdapter(&gorm.DB{}))
+
+	t.Run("streams_with_isolated_builder_and_refreshes_meta", func(t *testing.T) {
+		baseBuilder := NewGormBuilder[TestEntity](data)
+		list := NewList[TestEntity]()
+		list.SetQuerier(baseBuilder)
+		list.Use(func(
+			ctx context.Context,
+			b Querier[TestEntity],
+			next func(context.Context) (core.Result[TestEntity], error),
+		) (core.Result[TestEntity], error) {
+			if len(b.GetQueryMeta().CursorValues) == 0 {
+				return &core.CursorPageResult[TestEntity]{
+					Items:            []*TestEntity{{ID: 1, Name: "A"}, {ID: 2, Name: "B"}},
+					Total:            3,
+					NextCursorValues: []any{uint32(2)},
+				}, nil
+			}
+			return &core.CursorPageResult[TestEntity]{
+				Items:            []*TestEntity{{ID: 3, Name: "C"}},
+				Total:            0,
+				NextCursorValues: []any{uint32(3)},
+			}, nil
+		})
+
+		cur, err := list.OpenCursor(
+			ctx,
+			WithCursorField("id"),
+			WithLimit(2),
+			WithNeedPagination(false),
+			WithNeedTotal(true),
+		)
+		if err != nil {
+			t.Fatalf("List.OpenCursor error: %v", err)
+		}
+		defer func() { _ = cur.Close() }()
+
+		var ids []uint32
+		for cur.NextBatch() {
+			for _, item := range cur.Batch() {
+				ids = append(ids, item.ID)
+			}
+			_ = list.GetQueryMeta()
+		}
+		if err := cur.Err(); err != nil {
+			t.Fatalf("unexpected cursor error: %v", err)
+		}
+		if !reflect.DeepEqual(ids, []uint32{1, 2, 3}) {
+			t.Fatalf("expected [1 2 3], got %v", ids)
+		}
+		if cur.Total() != 3 {
+			t.Fatalf("expected Total=3, got %d", cur.Total())
+		}
+		if baseBuilder.GetQueryMeta().IsCursorQuery || len(baseBuilder.builder.middlewares) != 0 {
+			t.Fatalf("injected base builder must stay isolated, got meta=%+v", baseBuilder.GetQueryMeta())
+		}
+		if list.GetQueryMeta().StartTime.IsZero() {
+			t.Fatal("expected List.GetQueryMeta() to record StartTime")
+		}
+	})
+
+	t.Run("unsupported_datasource_returns_ErrDataSourceInvalid", func(t *testing.T) {
+		list := NewList[TestEntity]()
+		list.SetDataSource(core.DataSource(99))
+
+		cur, err := list.OpenCursor(ctx, WithCursorField("id"), WithData(&core.DBProxy{}))
+		if cur != nil || !errors.Is(err, ErrDataSourceInvalid) {
+			t.Fatalf("expected nil cursor and ErrDataSourceInvalid, got cur=%v err=%v", cur, err)
+		}
+	})
+
+	t.Run("querier_without_CursorOpener_returns_ErrCursorOpenerNotSupported", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		list := NewList[TestEntity]()
+		list.SetQuerier(NewMockQuerier[TestEntity](ctrl))
+
+		cur, err := list.OpenCursor(ctx, WithCursorField("id"))
+		if cur != nil || !errors.Is(err, ErrCursorOpenerNotSupported) {
+			t.Fatalf("expected nil cursor and ErrCursorOpenerNotSupported, got cur=%v err=%v", cur, err)
+		}
+	})
+
+	t.Run("recovers_open_panic_and_pull_panic", func(t *testing.T) {
+		// 打开阶段 panic（BeforeQueryHook）
+		list1 := NewListWithData[TestEntity](Gorm, data)
+		list1.SetBeforeQueryHook(func(ctx context.Context) context.Context {
+			panic("open hook exploded")
+		})
+		cur1, err := list1.OpenCursor(ctx, WithCursorField("id"))
+		if cur1 != nil || err == nil || !strings.Contains(err.Error(), "open cursor panic recovered") || !strings.Contains(err.Error(), "open hook exploded") {
+			t.Fatalf("expected recovered open panic error, got cur=%v err=%v", cur1, err)
+		}
+
+		// 拉取阶段 panic（中间件）
+		list2 := NewListWithData[TestEntity](Gorm, data)
+		list2.Use(func(
+			ctx context.Context,
+			b Querier[TestEntity],
+			next func(context.Context) (core.Result[TestEntity], error),
+		) (core.Result[TestEntity], error) {
+			panic("pull middleware exploded")
+		})
+		cur2, err := list2.OpenCursor(ctx, WithCursorField("id"))
+		if err != nil {
+			t.Fatalf("OpenCursor unexpected error: %v", err)
+		}
+		defer func() { _ = cur2.Close() }()
+
+		if cur2.Next() {
+			t.Fatal("expected Next()=false after middleware panic")
+		}
+		if cur2.Err() == nil || !strings.Contains(cur2.Err().Error(), "open cursor panic recovered") || !strings.Contains(cur2.Err().Error(), "pull middleware exploded") {
+			t.Fatalf("expected recovered pull panic in cur.Err(), got %v", cur2.Err())
+		}
+	})
+}
+
+func TestOpenCursor_SingleActiveCursorPerBuilder(t *testing.T) {
+	ctx := context.Background()
+	data := NewDBProxyWithAdapters(NewGormAdapter(&gorm.DB{}))
+
+	b := NewGormBuilder[CursorTestEntity](data)
+	b.SetLimit(2).
+		SetNeedPagination(false).
+		Use(func(ctx context.Context, q Querier[CursorTestEntity], next func(context.Context) (core.Result[CursorTestEntity], error)) (core.Result[CursorTestEntity], error) {
+			meta := q.GetQueryMeta()
+			if len(meta.CursorFields) != 1 || meta.CursorFields[0] != "id" {
+				t.Fatalf("expected auto cursor field [id] intact, got %v", meta.CursorFields)
+			}
+			if len(meta.CursorValues) == 0 {
+				return &core.CursorPageResult[CursorTestEntity]{
+					Items:            []*CursorTestEntity{{ID: 1}, {ID: 2}},
+					NextCursorValues: []any{uint32(2)},
+				}, nil
+			}
+			return &core.CursorPageResult[CursorTestEntity]{
+				Items:            []*CursorTestEntity{{ID: 3}},
+				NextCursorValues: []any{uint32(3)},
+			}, nil
+		})
+
+	cur1, err := b.OpenCursor(ctx)
+	if err != nil {
+		t.Fatalf("first OpenCursor error: %v", err)
+	}
+	defer func() { _ = cur1.Close() }()
+
+	if !cur1.Next() || cur1.Item().ID != 1 {
+		t.Fatalf("expected cur1 first item ID=1, got %v", cur1.Item())
+	}
+
+	// 活动游标未关闭时，同一 builder 再次 OpenCursor 必须返回 ErrCursorAlreadyActive
+	cur2, err := b.OpenCursor(ctx)
+	if cur2 != nil || !errors.Is(err, ErrCursorAlreadyActive) {
+		t.Fatalf("expected nil cursor and ErrCursorAlreadyActive, got cur=%v err=%v", cur2, err)
+	}
+
+	// 同一 builder 嵌套执行 QueryCursor 同样返回 ErrCursorAlreadyActive，且不破坏 cur1
+	var nestedErr error
+	for _, iterErr := range b.QueryCursor(ctx) {
+		nestedErr = iterErr
+		break
+	}
+	if !errors.Is(nestedErr, ErrCursorAlreadyActive) {
+		t.Fatalf("expected nested QueryCursor ErrCursorAlreadyActive, got %v", nestedErr)
+	}
+
+	// 克隆出的副本不继承活动标记，可以独立打开游标
+	clonedCur, err := b.Clone().OpenCursor(ctx)
+	if err != nil {
+		t.Fatalf("cloned builder OpenCursor unexpected error: %v", err)
+	}
+	_ = clonedCur.Close()
+
+	// cur1 状态未被破坏，可完整消费剩余记录（含跨批次）
+	got := []uint32{cur1.Item().ID}
+	for cur1.Next() {
+		got = append(got, cur1.Item().ID)
+	}
+	if err := cur1.Err(); err != nil {
+		t.Fatalf("cur1 unexpected error: %v", err)
+	}
+	if !reflect.DeepEqual(got, []uint32{1, 2, 3}) {
+		t.Fatalf("expected cur1 to finish [1 2 3], got %v", got)
+	}
+
+	// cur1 自然结束（已自动释放）后，同一 builder 可以再次 OpenCursor
+	cur3, err := b.OpenCursor(ctx)
+	if err != nil {
+		t.Fatalf("reopen after EOF unexpected error: %v", err)
+	}
+	if err := cur3.Close(); err != nil {
+		t.Fatalf("cur3 Close error: %v", err)
+	}
+
+	// 显式 Close 提前释放后，同样允许再次 OpenCursor
+	cur4, err := b.OpenCursor(ctx)
+	if err != nil {
+		t.Fatalf("reopen after Close unexpected error: %v", err)
+	}
+	_ = cur4.Close()
+}
+
+type closableOpenCursorStub struct {
+	*bareCursorPipelineStub
+	openFn  func(context.Context) (*Cursor[CursorTestEntity], error)
+	closeFn func() error
+}
+
+func (s *closableOpenCursorStub) OpenCursor(ctx context.Context) (*Cursor[CursorTestEntity], error) {
+	return s.openFn(ctx)
+}
+
+func (s *closableOpenCursorStub) Close() error {
+	if s.closeFn != nil {
+		return s.closeFn()
+	}
+	return nil
+}
+
+func TestListOpenCursor_ClosesIsolatedQuerierOnOpenFailure(t *testing.T) {
+	const testDS core.DataSource = 201
+	defer RegisterBuilder[CursorTestEntity](testDS, nil)
+
+	t.Run("closes_on_open_error", func(t *testing.T) {
+		var closeCount int
+		openErr := errors.New("open backend failed")
+		RegisterBuilder[CursorTestEntity](testDS, func(*core.DBProxy) Querier[CursorTestEntity] {
+			return &closableOpenCursorStub{
+				bareCursorPipelineStub: &bareCursorPipelineStub{meta: core.QueryMeta{DataSource: testDS}},
+				openFn: func(context.Context) (*Cursor[CursorTestEntity], error) {
+					return nil, openErr
+				},
+				closeFn: func() error {
+					closeCount++
+					return nil
+				},
+			}
+		})
+
+		list := NewListWithData[CursorTestEntity](testDS, &core.DBProxy{})
+		cur, err := list.OpenCursor(context.Background(), WithCursorField("id"))
+		if cur != nil || !errors.Is(err, openErr) {
+			t.Fatalf("expected nil cursor and openErr, got cur=%v err=%v", cur, err)
+		}
+		if closeCount != 1 {
+			t.Fatalf("expected isolated querier closed once on open error, got %d", closeCount)
+		}
+	})
+
+	t.Run("closes_on_open_panic", func(t *testing.T) {
+		var closeCount int
+		RegisterBuilder[CursorTestEntity](testDS, func(*core.DBProxy) Querier[CursorTestEntity] {
+			return &closableOpenCursorStub{
+				bareCursorPipelineStub: &bareCursorPipelineStub{meta: core.QueryMeta{DataSource: testDS}},
+				openFn: func(context.Context) (*Cursor[CursorTestEntity], error) {
+					panic("open exploded")
+				},
+				closeFn: func() error {
+					closeCount++
+					return nil
+				},
+			}
+		})
+
+		list := NewListWithData[CursorTestEntity](testDS, &core.DBProxy{})
+		cur, err := list.OpenCursor(context.Background(), WithCursorField("id"))
+		if cur != nil || err == nil || !strings.Contains(err.Error(), "open exploded") {
+			t.Fatalf("expected recovered panic error, got cur=%v err=%v", cur, err)
+		}
+		if closeCount != 1 {
+			t.Fatalf("expected isolated querier closed once on open panic, got %d", closeCount)
+		}
+	})
+
+	t.Run("does_not_close_early_on_open_success", func(t *testing.T) {
+		var closeCount int
+		RegisterBuilder[CursorTestEntity](testDS, func(*core.DBProxy) Querier[CursorTestEntity] {
+			stub := &closableOpenCursorStub{
+				bareCursorPipelineStub: &bareCursorPipelineStub{meta: core.QueryMeta{DataSource: testDS}},
+				closeFn: func() error {
+					closeCount++
+					return nil
+				},
+			}
+			stub.openFn = func(ctx context.Context) (*Cursor[CursorTestEntity], error) {
+				return &Cursor[CursorTestEntity]{
+					ctx:       ctx,
+					batchSize: 1,
+					idx:       -1,
+					fetchBatch: func(context.Context, []any, bool) ([]*CursorTestEntity, []any, int64, bool, error) {
+						return nil, nil, 0, false, nil
+					},
+					onClose: stub.Close,
+				}, nil
+			}
+			return stub
+		})
+
+		list := NewListWithData[CursorTestEntity](testDS, &core.DBProxy{})
+		cur, err := list.OpenCursor(context.Background(), WithCursorField("id"))
+		if err != nil || cur == nil {
+			t.Fatalf("expected valid cursor, got cur=%v err=%v", cur, err)
+		}
+		if closeCount != 0 {
+			t.Fatalf("expected no premature close on successful OpenCursor, got %d", closeCount)
+		}
+		if err := cur.Close(); err != nil {
+			t.Fatalf("Close error: %v", err)
+		}
+		if closeCount != 1 {
+			t.Fatalf("expected close once via cur.Close(), got %d", closeCount)
 		}
 	})
 }

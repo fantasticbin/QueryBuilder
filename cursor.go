@@ -2,8 +2,13 @@ package builder
 
 import (
 	"context"
-	"iter"
+	"errors"
+	"io"
+	"slices"
 	"strings"
+
+	"github.com/fantasticbin/QueryBuilder/v2/core"
+	"github.com/fantasticbin/QueryBuilder/v2/util"
 )
 
 // CursorValueOverlayer 由内置构建器实现，用于 QueryCursor 每批向 GetQueryMeta 注入当前游标
@@ -80,137 +85,6 @@ func isUniformCursorDirection(fields []cursorSortField) (asc bool, ok bool) {
 	return first, true
 }
 
-// cursorBatch 游标分批循环产出的单个内部批次（值类型，避免逐条迭代时的额外堆分配）
-type cursorBatch[R any] struct {
-	Items            []*R
-	NextCursorValues []any
-	Total            int64
-	HasMore          bool
-	IsFirstBatch     bool
-}
-
-// buildCursorBatchIterator 构建按批次产出的游标迭代器
-// 封装"检查 ctx → 分批获取 → 收集首批总数 → yield 非空批次 → 判断单批/尾批 → 更新游标"的迭代循环
-// 每次迭代该 seq 都会使用独立的 cursorValues 与 isFirstBatch 状态，可安全重复迭代
-// 参数:
-//
-//	ctx: 上下文
-//	batchSize: 每批次获取的数据条数
-//	initialCursorValues: 初始游标值（为 nil 时从数据集起始位置开始）
-//	singleBatch: 是否只获取单批次
-//	fetchBatch: 分批获取函数，由各构建器提供
-//	totalPtr: 总数指针，用于接收首批次查询返回的总数（可为 nil）
-func buildCursorBatchIterator[R any](
-	ctx context.Context,
-	batchSize int,
-	initialCursorValues []any,
-	singleBatch bool,
-	fetchBatch cursorFetchBatch[R],
-	totalPtr *int64,
-) iter.Seq2[cursorBatch[R], error] {
-	return func(yield func(cursorBatch[R], error) bool) {
-		// 使用初始游标值（可能为 nil，表示从头开始）
-		cursorValues := initialCursorValues
-		isFirstBatch := true
-
-		for {
-			// 检查 context 是否已取消
-			if err := ctx.Err(); err != nil {
-				yield(cursorBatch[R]{}, err)
-				return
-			}
-
-			// 获取一批数据
-			batch, nextCursorValues, total, hasMore, err := fetchBatch(ctx, cursorValues, isFirstBatch)
-			if err != nil {
-				yield(cursorBatch[R]{}, err)
-				return
-			}
-
-			// 首批次时收集总数
-			currentFirst := isFirstBatch
-			if currentFirst && totalPtr != nil {
-				*totalPtr = total
-			}
-			isFirstBatch = false
-
-			// 当前批次返回 0 条记录，终止迭代
-			if len(batch) == 0 {
-				return
-			}
-
-			if !yield(cursorBatch[R]{
-				Items:            batch,
-				NextCursorValues: nextCursorValues,
-				Total:            total,
-				HasMore:          hasMore,
-				IsFirstBatch:     currentFirst,
-			}, nil) {
-				// 调用方通过 break 提前终止
-				return
-			}
-
-			// 单批次模式，获取完即终止
-			if singleBatch {
-				return
-			}
-
-			// 当前批次返回的记录数小于 batchSize，已到达数据末尾
-			if len(batch) < batchSize {
-				return
-			}
-
-			// 更新游标值（由各构建器在 fetchBatch 中自行提取）；
-			// 同时拦截 nil 与空切片 []any{}，避免下一轮退化为无游标条件导致死循环
-			if len(nextCursorValues) == 0 {
-				yield(cursorBatch[R]{}, ErrFetchBatchCursorMissing)
-				return
-			}
-			cursorValues = nextCursorValues
-		}
-	}
-}
-
-// buildCursorIterator 构建逐条产出的游标迭代器
-// 复用 buildCursorBatchIterator 的分批拉取与游标推进逻辑，将每批记录逐条 yield 给调用方
-// 参数:
-//
-//	ctx: 上下文
-//	batchSize: 每批次获取的数据条数
-//	initialCursorValues: 初始游标值（为 nil 时从数据集起始位置开始）
-//	singleBatch: 是否只获取单批次
-//	fetchBatch: 分批获取函数，由各构建器提供
-//	totalPtr: 总数指针，用于接收首批次查询返回的总数（可为 nil）
-//
-// 返回:
-//
-//	iter.Seq2[*R, error]: 迭代器类型
-func buildCursorIterator[R any](
-	ctx context.Context,
-	batchSize int,
-	initialCursorValues []any,
-	singleBatch bool,
-	fetchBatch cursorFetchBatch[R],
-	totalPtr *int64,
-) iter.Seq2[*R, error] {
-	batchSeq := buildCursorBatchIterator[R](ctx, batchSize, initialCursorValues, singleBatch, fetchBatch, totalPtr)
-	return func(yield func(*R, error) bool) {
-		for batch, err := range batchSeq {
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			// 逐条 yield
-			for _, item := range batch.Items {
-				if !yield(item, nil) {
-					// 调用方通过 break 提前终止
-					return
-				}
-			}
-		}
-	}
-}
-
 // resolveInitialCursorValues 解析初始游标值
 // 优先级：cursorValues（方案B：显式设置）> start（方案A：复用 start 作为单字段数值游标）
 // 返回 nil 表示从数据集起始位置开始查询
@@ -253,4 +127,324 @@ func cursorSortFieldNames(fields []cursorSortField) []string {
 	}
 
 	return names
+}
+
+// CursorOpener 支持打开 Pull 模式游标的可选扩展接口
+// 内置构建器（GormBuilder / MongoBuilder / ElasticSearchBuilder）均已实现该接口；
+// 自定义 Querier 可按需实现，以便通过 List.OpenCursor 使用 Pull 游标。
+// 泛型参数:
+//
+//	R: 查询结果的实体类型
+type CursorOpener[R any] interface {
+	// OpenCursor 打开 Pull 模式游标，调用方需通过 defer cur.Close() 释放资源
+	OpenCursor(ctx context.Context) (*Cursor[R], error)
+}
+
+type cursorState uint8
+
+const (
+	cursorStateReady         cursorState = iota // 初始/正常可继续拉取
+	cursorStateExhausted                        // 当前批为单批或尾批（len < batchSize），下一次拉取直接正常结束
+	cursorStateMissingCursor                    // 当前满批缺失下一页游标值，下一次拉取返回 ErrFetchBatchCursorMissing
+	cursorStateDone                             // 迭代已结束并释放资源，尚未显式 Close
+	cursorStateClosed                           // 已显式 Close（幂等终态）
+)
+
+type cursorFlags uint8
+
+const (
+	cursorFlagSingleBatch  cursorFlags = 1 << iota // 单批分页模式
+	cursorFlagNeedTotal                            // 需要统计总数
+	cursorFlagFetchedFirst                         // 已拉取过首批次
+	cursorFlagHooked                               // 已触发过至少一次 AfterQueryHook
+	cursorFlagReleased                             // 已释放缓冲与底层资源
+)
+
+func (f *cursorFlags) has(flag cursorFlags) bool { return *f&flag != 0 }
+func (f *cursorFlags) set(flag cursorFlags)      { *f |= flag }
+
+// Cursor Pull 模式游标迭代器（纯状态机实现，无后台 goroutine/协程开销）。
+// 支持逐条拉取（Next + Item）与按批拉取（NextBatch + Batch），同时暴露 Total、CursorValues、Err 与 Close。
+// 调用方应在 OpenCursor 成功后立即使用 defer cur.Close() 确保提前退出时及时释放后端资源（如 ES PIT）。
+// 注意：Cursor 非并发安全，仅限单个 goroutine 顺序消费；同一构建器实例同一时刻仅允许存在一个活动游标
+// （通过 List.OpenCursor 打开时每次基于隔离副本，无此限制）。
+// 泛型参数:
+//
+//	R: 查询结果的实体类型
+type Cursor[R any] struct {
+	ctx       context.Context
+	batchSize int
+	state     cursorState
+	flags     cursorFlags
+
+	nextCursor       []any // 下一批查询传入的游标值
+	lastCursorValues []any // 最近一次非空批次末条游标值（首次拉取前为初始游标值）
+	cursorTotal      int64 // 首批次返回的原始总数
+	lastTotal        int64 // 对外暴露的解析后总数
+
+	batch        []*R // 当前已拉取并缓冲的批次
+	currentBatch []*R // 最近一次 NextBatch() 定位的批次切片
+	idx          int  // 当前 Next() 定位的下标（-1 表示未定位；len(batch) 表示整批已消费）
+
+	fetchBatch    cursorFetchBatch[R]
+	afterHook     AfterQueryHook[R]
+	onClose       func() error
+	recoverPrefix string
+
+	err      error
+	closeErr error
+}
+
+// 编译期接口一致性校验
+var (
+	_ io.Closer         = (*Cursor[any])(nil)
+	_ CursorOpener[any] = (*GormBuilder[any])(nil)
+	_ CursorOpener[any] = (*MongoBuilder[any])(nil)
+	_ CursorOpener[any] = (*ElasticSearchBuilder[any])(nil)
+	_ CursorOpener[any] = unsupportedQuerier[any]{}
+)
+
+// Next 推进到下一条记录；当前批缓冲耗尽时自动按游标拉取下一批。
+// 返回 true 表示可通过 Item() 读取当前记录；返回 false 表示迭代结束、已关闭或发生错误（需检查 Err()）。
+func (c *Cursor[R]) Next() bool {
+	if c == nil || c.state >= cursorStateDone {
+		return false
+	}
+	c.currentBatch = nil
+
+	if c.idx+1 < len(c.batch) {
+		c.idx++
+		return true
+	}
+
+	if !c.fetchNextBatch() {
+		return false
+	}
+	c.idx = 0
+	return true
+}
+
+// Item 返回最近一次 Next() 定位到的记录。
+// 在首次调用 Next() 之前、迭代结束、调用 NextBatch() 或 Close() 之后返回 nil。
+func (c *Cursor[R]) Item() *R {
+	if c == nil || c.state >= cursorStateDone || c.idx < 0 || c.idx >= len(c.batch) {
+		return nil
+	}
+	return c.batch[c.idx]
+}
+
+// NextBatch 推进到下一批记录，适合批量写入、进度统计与断点续查场景。
+// 若此前通过 Next() 仅消费了当前批次的部分记录，会先返回当前批次剩余未消费记录，避免静默丢数据。
+// 返回 true 表示可通过 Batch() 读取当前批次；返回 false 表示迭代结束、已关闭或发生错误（需检查 Err()）。
+func (c *Cursor[R]) NextBatch() bool {
+	if c == nil || c.state >= cursorStateDone {
+		return false
+	}
+	c.currentBatch = nil
+
+	if c.idx+1 < len(c.batch) {
+		c.currentBatch = c.batch[c.idx+1:]
+		c.idx = len(c.batch)
+		return true
+	}
+
+	if !c.fetchNextBatch() {
+		return false
+	}
+	c.currentBatch = c.batch
+	c.idx = len(c.batch)
+	return true
+}
+
+// Batch 返回最近一次 NextBatch() 定位到的批次切片。
+// 在首次调用 NextBatch() 之前、迭代结束、调用 Next() 或 Close() 之后返回 nil。
+func (c *Cursor[R]) Batch() []*R {
+	if c == nil || c.state >= cursorStateDone {
+		return nil
+	}
+	return c.currentBatch
+}
+
+// Total 返回当前游标统计总数：
+//   - needTotal=true 时，在首批次拉取完成后返回首批次 COUNT 结果（后续批次与结束后保持不变）；
+//   - needTotal=false 时，返回最近一次拉取批次的记录数；
+//   - 尚未拉取任何批次前返回 0。
+func (c *Cursor[R]) Total() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.lastTotal
+}
+
+// CursorValues 返回当前已拉取批次末条记录对应的游标值副本（防御性拷贝，原地修改不影响内部游标推进）。
+// 尚未拉取任何批次前返回初始游标值；迭代结束后保留最后一批非空数据的游标值，便于断点记录或增量续查。
+func (c *Cursor[R]) CursorValues() []any {
+	if c == nil {
+		return nil
+	}
+	return slices.Clone(c.lastCursorValues)
+}
+
+// Err 返回迭代期间遇到的首个错误；正常结束或未出错时提前 Close() 返回 nil。
+// 注意：Close() 不会清除已记录的迭代错误；关闭底层资源产生的错误通过 Close() 返回值暴露，不写入 Err()。
+func (c *Cursor[R]) Err() error {
+	if c == nil {
+		return nil
+	}
+	return c.err
+}
+
+// Close 关闭游标并释放后端资源（如 Elasticsearch PIT）与构建器临时游标状态。
+// 幂等，多次调用安全；实现 io.Closer 接口。
+func (c *Cursor[R]) Close() error {
+	if c == nil || c.state == cursorStateClosed {
+		return nil
+	}
+	c.state = cursorStateClosed
+	c.release()
+	return c.closeErr
+}
+
+// fetchNextBatch 拉取下一批非空数据并更新内部状态机。
+func (c *Cursor[R]) fetchNextBatch() (ok bool) {
+	if c.state >= cursorStateDone {
+		return false
+	}
+	if c.recoverPrefix != "" {
+		defer func() {
+			if r := recover(); r != nil {
+				c.err = util.PanicToError(c.recoverPrefix, r)
+				if c.state < cursorStateDone {
+					c.state = cursorStateDone
+				}
+				c.release()
+				ok = false
+			}
+		}()
+	}
+
+	switch c.state {
+	case cursorStateExhausted:
+		c.state = cursorStateDone
+		c.release()
+		return false
+	case cursorStateMissingCursor:
+		c.fail(ErrFetchBatchCursorMissing)
+		return false
+	}
+	if c.fetchBatch == nil {
+		c.state = cursorStateDone
+		c.release()
+		return false
+	}
+
+	if c.ctx != nil {
+		if err := c.ctx.Err(); err != nil {
+			c.fail(err)
+			return false
+		}
+	}
+
+	isFirstBatch := !c.flags.has(cursorFlagFetchedFirst)
+	batch, nextCV, total, hasMore, err := c.fetchBatch(c.ctx, c.nextCursor, isFirstBatch)
+	if err != nil {
+		c.fail(err)
+		return false
+	}
+
+	if isFirstBatch {
+		c.cursorTotal = total
+		c.flags.set(cursorFlagFetchedFirst)
+	}
+
+	needTotal := c.flags.has(cursorFlagNeedTotal)
+	if len(batch) == 0 {
+		if !c.flags.has(cursorFlagHooked) {
+			c.lastTotal = resolveQueryTotal(needTotal, 0, c.cursorTotal)
+			c.invokeBatchAfterHook(nil, c.lastTotal, false, nil, nil)
+		}
+		if c.state < cursorStateDone {
+			c.state = cursorStateDone
+		}
+		c.release()
+		return false
+	}
+
+	resolvedTotal := resolveQueryTotal(needTotal, len(batch), c.cursorTotal)
+	c.lastTotal = resolvedTotal
+	c.invokeBatchAfterHook(batch, resolvedTotal, hasMore, nextCV, nil)
+	if c.state >= cursorStateDone {
+		return false
+	}
+	c.lastCursorValues = nextCV
+
+	switch {
+	case c.flags.has(cursorFlagSingleBatch) || len(batch) < c.batchSize:
+		c.state = cursorStateExhausted
+	case len(nextCV) == 0:
+		c.state = cursorStateMissingCursor
+	default:
+		c.nextCursor = nextCV
+	}
+
+	c.batch = batch
+	return true
+}
+
+// fail 记录错误、通知后置钩子并立即释放底层资源。
+func (c *Cursor[R]) fail(err error) {
+	c.err = err
+	if c.state < cursorStateDone {
+		c.state = cursorStateDone
+	}
+	total := resolveQueryTotal(c.flags.has(cursorFlagNeedTotal), 0, c.cursorTotal)
+	c.invokeBatchAfterHook(nil, total, false, nil, err)
+	c.release()
+}
+
+// invokeBatchAfterHook 以完整批次元数据触发 AfterQueryHook（防御性拷贝游标值）。
+func (c *Cursor[R]) invokeBatchAfterHook(items []*R, total int64, hasMore bool, nextCV []any, err error) {
+	if c.afterHook == nil {
+		return
+	}
+	c.afterHook(c.ctx, &core.CursorPageResult[R]{
+		Items:            items,
+		Total:            total,
+		HasMore:          hasMore,
+		NextCursorValues: slices.Clone(nextCV),
+	}, err)
+	c.flags.set(cursorFlagHooked)
+}
+
+// release 幂等释放当前缓冲引用与底层资源回调，同时保留 Err / Total / CursorValues 供收尾读取。
+func (c *Cursor[R]) release() {
+	if c.flags.has(cursorFlagReleased) {
+		return
+	}
+	c.flags.set(cursorFlagReleased)
+	c.batch = nil
+	c.currentBatch = nil
+	c.idx = -1
+	if c.onClose != nil {
+		fn := c.onClose
+		c.onClose = nil
+		c.closeErr = fn()
+	}
+}
+
+// appendOnClose 在现有清理回调之后追加收尾逻辑（例如 List 刷新元信息快照）。
+func (c *Cursor[R]) appendOnClose(fn func() error) {
+	if c == nil || fn == nil {
+		return
+	}
+	prev := c.onClose
+	if prev == nil {
+		c.onClose = fn
+		return
+	}
+	c.onClose = func() error {
+		err1 := prev()
+		err2 := fn()
+		return errors.Join(err1, err2)
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"regexp"
 	"slices"
@@ -43,6 +44,10 @@ var (
 	ErrPITRequiresESBuilder = errors.New("QueryPageWithPIT requires ElasticSearchBuilder")
 	// ErrFetchBatchCursorMissing 游标批次非空时未返回下一页游标值
 	ErrFetchBatchCursorMissing = errors.New("fetchBatch must return nextCursorValues when batch is not empty")
+	// ErrCursorOpenerNotSupported 自定义 Querier 未实现 CursorOpener 扩展接口
+	ErrCursorOpenerNotSupported = errors.New("querier does not implement CursorOpener")
+	// ErrCursorAlreadyActive 同一构建器实例已存在未关闭的活动游标
+	ErrCursorAlreadyActive = errors.New("builder already has an active cursor; close it before opening another")
 	// ErrInvalidField 字段投影名不是安全的标识符或点分路径
 	ErrInvalidField = errors.New("invalid field name")
 )
@@ -187,6 +192,7 @@ type cursorConfig struct {
 	isPITQuery            bool              // 是否为 Elasticsearch PIT + search_after 查询模式
 	cursorValueOverlaySet bool              // 是否已设置当前批次游标覆盖
 	cursorFieldsAuto      bool              // 游标字段是否由 ensureDefaultCursorField 自动注入
+	cursorActive          bool              // 是否存在尚未结束/关闭的活动 Pull 游标
 }
 
 // clone 返回 cursorConfig 的深拷贝
@@ -196,6 +202,7 @@ func (c cursorConfig) clone() cursorConfig {
 	c.parsedCursorFields = slices.Clone(c.parsedCursorFields)
 	c.cursorValueOverlay = nil
 	c.cursorValueOverlaySet = false
+	c.cursorActive = false
 	return c
 }
 
@@ -315,30 +322,70 @@ func (b *builder[B, R]) QueryList(ctx context.Context) (*core.ListResult[R], err
 	return listResultFromResult(result), nil
 }
 
+// OpenCursor 打开 Pull 模式游标迭代器（实现 CursorOpener 接口）
+// 在打开阶段完成游标模式标记、参数校验与 BeforeQueryHook 执行，首批次数据延迟到首次 Next/NextBatch 时拉取；
+// 每个构建器实例同一时刻仅允许一个活动游标（重复打开返回 ErrCursorAlreadyActive），
+// 调用方应使用 defer cur.Close() 确保提前退出时及时释放后端资源（如 ES PIT）并恢复构建器状态；
+// 如需交错消费多个游标，请为每个游标使用独立构建器实例或通过 List.OpenCursor 打开。
+func (b *builder[B, R]) OpenCursor(ctx context.Context) (cur *Cursor[R], err error) {
+	if b.cursorActive {
+		return nil, ErrCursorAlreadyActive
+	}
+	b.cursorActive = true
+	b.beginQueryMode(true, false)
+	committed := false
+	defer func() {
+		if !committed {
+			b.finishCursorQuery()
+			b.cursorActive = false
+		}
+	}()
+
+	if err = b.prepareAndValidate(); err != nil {
+		return nil, err
+	}
+
+	cur = newMiddlewareContext[R](b).openCursor(
+		ctx,
+		func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
+			return b.selfRef.doCursorQuery(ctx, cursorValues, isFirstBatch, false)
+		},
+		func() error {
+			defer func() {
+				b.finishCursorQuery()
+				b.cursorActive = false
+			}()
+			var closeErr error
+			if closer, ok := any(b.selfRef).(io.Closer); ok {
+				closeErr = closer.Close()
+			}
+			b.selfRef.cleanupCursorQuery(nil, nil)
+			return closeErr
+		},
+	)
+	committed = true
+	return cur, nil
+}
+
 // QueryCursor 执行游标分页查询，返回逐条产出的迭代器（实现 Querier 接口）
-// 延迟初始化：仅在实际开始迭代时才进入游标查询模式、校验参数并触发钩子与查询，
+// 延迟初始化：仅在实际开始迭代时才调用 OpenCursor 进入游标查询模式、校验参数并触发钩子与查询，
 // 未迭代的返回值不会污染构建器状态；同一返回值也可安全地重复迭代。
 func (b *builder[B, R]) QueryCursor(ctx context.Context) iter.Seq2[*R, error] {
 	return func(yield func(*R, error) bool) {
-		b.beginQueryMode(true, false)
-		defer b.finishCursorQuery()
-
-		if err := b.prepareAndValidate(); err != nil {
+		cur, err := b.OpenCursor(ctx)
+		if err != nil {
 			yield(nil, err)
 			return
 		}
-		defer b.selfRef.cleanupCursorQuery(nil, nil)
+		defer func() { _ = cur.Close() }()
 
-		innerIter := newMiddlewareContext[R](b).executeCursorWithMiddlewares(
-			ctx,
-			func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
-				return b.selfRef.doCursorQuery(ctx, cursorValues, isFirstBatch, false)
-			},
-		)
-		for item, err := range innerIter {
-			if !yield(item, err) {
+		for cur.Next() {
+			if !yield(cur.Item(), nil) {
 				return
 			}
+		}
+		if err := cur.Err(); err != nil {
+			yield(nil, err)
 		}
 	}
 }

@@ -2,7 +2,6 @@ package builder
 
 import (
 	"context"
-	"iter"
 	"slices"
 	"time"
 
@@ -185,138 +184,86 @@ func (mc *middlewareContext[R]) prepareCursorPipeline(
 	return ctx, batchSize, initialCursorValues, runChain
 }
 
-// streamCursorBatches 以延迟执行方式驱动游标分批流水线：
-// 直到实际开始迭代时才运行 BeforeQueryHook、记录 StartTime 并拉取批次；
-// 每次重新迭代都拥有独立的 cursorTotal / cursorValues / hooked 状态，可安全重复迭代。
-// AfterQueryHook 直接接收每批完整结果（零逐条重拼拷贝），并在出错或空结果时保证至少回调一次。
-func (mc *middlewareContext[R]) streamCursorBatches(
-	ctx context.Context,
+// wrapCursorFetch 包装游标分批获取函数，统一注入批次游标覆盖并按需挂载中间件链。
+// 无中间件时走快速路径，跳过每批 queryFn 闭包与中间 CursorPageResult 堆分配。
+func (mc *middlewareContext[R]) wrapCursorFetch(
 	cursorQueryFn cursorFetchBatch[R],
-) iter.Seq2[cursorBatch[R], error] {
-	return func(yield func(cursorBatch[R], error) bool) {
-		batchCtx, batchSize, initialCursorValues, runChain := mc.prepareCursorPipeline(ctx)
+	runChain middlewareRunner[R],
+) cursorFetchBatch[R] {
+	if len(mc.middlewares) == 0 {
+		// 无中间件快速路径：跳过 queryFn 闭包与中间 CursorPageResult 的每批堆分配，
+		// 仍保持批次游标覆盖注入，供自定义 cursorQueryFn / AfterQueryHook 读取 GetQueryMeta
+		return func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
+			overlayQueryCursorValues(mc.querierRef, cursorValues)
+			batch, nextCV, total, more, err := cursorQueryFn(ctx, cursorValues, isFirstBatch)
+			return batch, nextCV, mc.resolveResultTotal(batch, total), more, err
+		}
+	}
 
-		var wrappedFetch cursorFetchBatch[R]
-		if len(mc.middlewares) == 0 {
-			// 无中间件快速路径：跳过 queryFn 闭包与中间 CursorPageResult 的每批堆分配，
-			// 仍保持批次游标覆盖注入，供自定义 cursorQueryFn / AfterQueryHook 读取 GetQueryMeta
-			wrappedFetch = func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
-				overlayQueryCursorValues(mc.querierRef, cursorValues)
-				batch, nextCV, total, more, err := cursorQueryFn(ctx, cursorValues, isFirstBatch)
-				return batch, nextCV, mc.resolveResultTotal(batch, total), more, err
-			}
-		} else {
-			// 包装 fetchBatch，使每批次查询经过中间件链
-			// 批次结果用 CursorPageResult 承载 NextCursorValues，缓存命中后仍能续查
-			wrappedFetch = func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
-				overlayQueryCursorValues(mc.querierRef, cursorValues)
+	// 包装 fetchBatch，使每批次查询经过中间件链
+	// 批次结果用 CursorPageResult 承载 NextCursorValues，缓存命中后仍能续查
+	return func(ctx context.Context, cursorValues []any, isFirstBatch bool) ([]*R, []any, int64, bool, error) {
+		overlayQueryCursorValues(mc.querierRef, cursorValues)
 
-				var nextCursorValues []any
-				var batchTotal int64
-				var batchHasMore bool
-				queryFn := func(ctx context.Context) (core.Result[R], error) {
-					batch, nextCV, total, more, err := cursorQueryFn(ctx, cursorValues, isFirstBatch)
-					nextCursorValues = nextCV
-					batchTotal = total
-					batchHasMore = more
-					return &core.CursorPageResult[R]{
-						Items:            batch,
-						Total:            mc.resolveResultTotal(batch, total),
-						HasMore:          more,
-						NextCursorValues: nextCV,
-					}, err
-				}
-
-				result, err := runChain(ctx, queryFn)
-				if result == nil {
-					return nil, nextCursorValues, batchTotal, batchHasMore, err
-				}
-				if restored := result.GetNextCursorValues(); restored != nil || result.GetResultKind() == core.ResultKindCursorPage {
-					nextCursorValues = restored
-				}
-				// 以中间件链返回的 total 与 hasMore 为权威：缓存命中时携带缓存的完整元信息（含 total=0），
-				// 缓存未命中时与 queryFn 计算结果一致
-				batchTotal = result.GetTotal()
-				batchHasMore = result.GetHasMore()
-				return result.GetItems(), nextCursorValues, batchTotal, batchHasMore, err
-			}
+		var nextCursorValues []any
+		var batchTotal int64
+		var batchHasMore bool
+		queryFn := func(ctx context.Context) (core.Result[R], error) {
+			batch, nextCV, total, more, err := cursorQueryFn(ctx, cursorValues, isFirstBatch)
+			nextCursorValues = nextCV
+			batchTotal = total
+			batchHasMore = more
+			return &core.CursorPageResult[R]{
+				Items:            batch,
+				Total:            mc.resolveResultTotal(batch, total),
+				HasMore:          more,
+				NextCursorValues: nextCV,
+			}, err
 		}
 
-		// 用于接收首批次查询返回的总数（needTotal 时有效）
-		var cursorTotal int64
-		batchSeq := buildCursorBatchIterator[R](
-			batchCtx,
-			batchSize,
-			initialCursorValues,
-			mc.needPagination,
-			wrappedFetch,
-			&cursorTotal,
-		)
-
-		hooked := false
-		invokeBatchHook := func(batch cursorBatch[R], total int64, err error) {
-			if mc.afterHook == nil {
-				return
-			}
-			mc.invokeAfterHook(batchCtx, &core.CursorPageResult[R]{
-				Items:            batch.Items,
-				Total:            total,
-				HasMore:          batch.HasMore,
-				NextCursorValues: slices.Clone(batch.NextCursorValues),
-			}, err)
-			hooked = true
+		result, err := runChain(ctx, queryFn)
+		if result == nil {
+			return nil, nextCursorValues, batchTotal, batchHasMore, err
 		}
-
-		for batch, err := range batchSeq {
-			if err != nil {
-				invokeBatchHook(cursorBatch[R]{}, mc.resolveResultTotal(nil, cursorTotal), err)
-				yield(cursorBatch[R]{}, err)
-				return
-			}
-
-			total := mc.resolveResultTotal(batch.Items, cursorTotal)
-			invokeBatchHook(batch, total, nil)
-			batch.Total = total
-
-			if !yield(batch, nil) {
-				return
-			}
+		if restored := result.GetNextCursorValues(); restored != nil || result.GetResultKind() == core.ResultKindCursorPage {
+			nextCursorValues = restored
 		}
-
-		// 空结果场景：与 QueryList/QueryPage 一样至少回调一次 AfterQueryHook
-		if mc.afterHook != nil && !hooked {
-			invokeBatchHook(cursorBatch[R]{}, mc.resolveResultTotal(nil, cursorTotal), nil)
-		}
+		// 以中间件链返回的 total 与 hasMore 为权威：缓存命中时携带缓存的完整元信息（含 total=0），
+		// 缓存未命中时与 queryFn 计算结果一致
+		batchTotal = result.GetTotal()
+		batchHasMore = result.GetHasMore()
+		return result.GetItems(), nextCursorValues, batchTotal, batchHasMore, err
 	}
 }
 
-// executeCursorWithMiddlewares 执行游标查询模式下的中间件链和钩子，逐条产出结果
-// 复用批次流水线 streamCursorBatches，避免逐条迭代时的二次切片重拼
-// 参数:
-//
-//	ctx: 请求上下文
-//	cursorQueryFn: 游标分批查询函数，接收 cursorValues 和 isFirstBatch 返回一批数据
-//
-// 返回:
-//
-//	iter.Seq2[*R, error]: 游标迭代器
-func (mc *middlewareContext[R]) executeCursorWithMiddlewares(
+// openCursor 构建 Pull 模式游标，封装 BeforeQueryHook、中间件链、批次游标覆盖与 AfterQueryHook 流水线。
+// 首个批次延迟到首次调用 Next/NextBatch 时拉取；onClose 在游标结束、出错或显式 Close 时最多执行一次。
+func (mc *middlewareContext[R]) openCursor(
 	ctx context.Context,
 	cursorQueryFn cursorFetchBatch[R],
-) iter.Seq2[*R, error] {
-	batchSeq := mc.streamCursorBatches(ctx, cursorQueryFn)
-	return func(yield func(*R, error) bool) {
-		for batch, err := range batchSeq {
-			if err != nil {
-				yield(nil, err)
-				return
-			}
-			for _, item := range batch.Items {
-				if !yield(item, nil) {
-					return
-				}
-			}
-		}
+	onClose func() error,
+) *Cursor[R] {
+	batchCtx, batchSize, initialCursorValues, runChain := mc.prepareCursorPipeline(ctx)
+	wrappedFetch := mc.wrapCursorFetch(cursorQueryFn, runChain)
+
+	var flags cursorFlags
+	if mc.needPagination {
+		flags.set(cursorFlagSingleBatch)
+	}
+	if mc.needTotal {
+		flags.set(cursorFlagNeedTotal)
+	}
+
+	return &Cursor[R]{
+		ctx:              batchCtx,
+		batchSize:        batchSize,
+		flags:            flags,
+		nextCursor:       initialCursorValues,
+		lastCursorValues: initialCursorValues,
+		idx:              -1,
+		fetchBatch:       wrappedFetch,
+		afterHook:        mc.afterHook,
+		onClose:          onClose,
 	}
 }
 

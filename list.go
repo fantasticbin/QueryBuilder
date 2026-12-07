@@ -322,6 +322,51 @@ func (l *List[R]) QueryCursor(
 	})
 }
 
+// OpenCursor 打开 Pull 模式游标迭代器，支持按条（Next/Item）或按批（NextBatch/Batch）主动拉取数据，
+// 同时可通过 Total/CursorValues/Err/Close 控制流式消费与资源释放。
+// 内置构建器均已实现 CursorOpener；自定义 Querier 需实现 CursorOpener[R]，否则返回 ErrCursorOpenerNotSupported。
+func (l *List[R]) OpenCursor(
+	ctx context.Context,
+	opts ...QueryOption,
+) (cur *Cursor[R], err error) {
+	defer recoverListError("open cursor panic recovered", &err, &cur)
+
+	options := LoadQueryOptions(opts...)
+	querier, isolated := l.buildQuerier(options)
+	// 若 OpenCursor 失败、panic 或未返回有效游标，防御性关闭一次性隔离构建器，避免后端资源泄漏；
+	// 一旦成功返回非 nil 游标，资源释放职责移交给 cur.Close()。
+	handoff := false
+	if isolated {
+		if closer, ok := querier.(io.Closer); ok {
+			defer func() {
+				if !handoff {
+					_ = closer.Close()
+				}
+			}()
+		}
+	}
+	opener, ok := querier.(CursorOpener[R])
+	if !ok {
+		return nil, ErrCursorOpenerNotSupported
+	}
+
+	l.passQueryOption(querier, options, true, true)
+	defer l.recordQueryMeta(querier, isolated)
+	cur, err = opener.OpenCursor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cur != nil {
+		cur.recoverPrefix = "open cursor panic recovered"
+		cur.appendOnClose(func() error {
+			l.recordQueryMeta(querier, isolated)
+			return nil
+		})
+		handoff = true
+	}
+	return cur, nil
+}
+
 // QueryPage 执行单批次游标分页查询，返回结构化的分页结果
 // 该方法会根据传入的 QueryOption 选项执行单批次游标分页查询
 // 返回当前页数据、是否有下一页、下一页游标值等信息

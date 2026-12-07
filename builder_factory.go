@@ -107,6 +107,10 @@ func (q unsupportedQuerier[R]) QueryCursor(context.Context) iter.Seq2[*R, error]
 	}
 }
 
+func (q unsupportedQuerier[R]) OpenCursor(context.Context) (*Cursor[R], error) {
+	return nil, q.err()
+}
+
 func (q unsupportedQuerier[R]) QueryPage(context.Context) (*core.CursorPageResult[R], error) {
 	return nil, q.err()
 }
