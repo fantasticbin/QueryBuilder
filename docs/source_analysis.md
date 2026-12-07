@@ -75,18 +75,19 @@ type builder[B queryBuilder[B, R], R any] struct { /* ... */ }
 | `builder.go`：`selfBuilder`、`queryBuilder`、`builder[B, R]` | C++ 的 **CRTP**（奇异递归模板模式，Curiously Recurring Template Pattern）；Go 1.18+ 泛型；Go 1.26 对自引用约束的强化（README 明确依赖） |
 | `gorm_builder.go`：`GormBuilder` + `setSelf` | 同上；流式接口（Fluent Interface，Martin Fowler） |
 
-### 2.2 Go 1.23+ 迭代器（`iter.Seq2`）
+### 2.2 Go 1.23+ Push 迭代器（`iter.Seq2`）与零协程 Pull 状态机（`Cursor[R]`）
 
 **定义**  
-标准库 `iter` 包提供的推送（push）风格序列：`iter.Seq2[V, E]` 适合「值 + 错误」成对产出（yield），用于流式消费大数据集，避免一次性装入内存。
+同时提供推送（Push）与拉取（Pull）两种流式消费模型：Push 风格使用标准库 `iter.Seq2[V, E]` 成对 yield 值与错误；Pull 风格使用纯状态机 `Cursor[R]`（无后台 goroutine、无 `iter.Pull2` 协程切换开销），支持逐条与按批主动拉取、双流归并、直接读取 `Total()` / `CursorValues()` 与显式 `Close()`。
 
 **项目中的形态**  
-`QueryCursor` 返回 `iter.Seq2[*R, error]`；`buildCursorIterator` 内循环「拉取一批 → 产出（yield）→ 更新游标」，并在每批前检查 `ctx.Err()`。
+- `Cursor[R]`（`cursor.go`）是统一的底层状态机：`Next/Item` 与 `NextBatch/Batch` 共享当前批缓冲（混用时自动交出本批剩余尾部，不丢不重），并在自然 EOF、出错或 `Close()` 时幂等释放资源；nil 与零值接收器均安全。
+- `builder.QueryCursor` 延迟委托给 `b.OpenCursor(ctx)`：仅构造 `iter.Seq2` 而不迭代时不会修改构建器状态或触发钩子/申请 PIT，且同一 `Seq2` 可安全重复迭代。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `cursor.go`：`buildCursorIterator` | Go 1.23 [Range over function / iterators](https://go.dev/blog/range-functions)；`iter` 包文档 |
-| `builder.go`：`QuerierCursor.QueryCursor` | 同上；迭代器（Iterator）模式 |
+| `cursor.go`：`Cursor[R]`、`CursorOpener[R]`、`Next` / `NextBatch` / `Close` | 数据库驱动游标模型（`database/sql.Rows`、`mongo.Cursor`）；有限状态机（FSM）零协程 Pull 迭代器 |
+| `builder.go`：`OpenCursor`、`QueryCursor` | Go 1.23 [Range over function / iterators](https://go.dev/blog/range-functions)；Push 复用 Pull 状态机的统一流式架构 |
 
 ### 2.3 函数选项模式（Functional Options）
 
@@ -144,6 +145,7 @@ type Querier[R any] interface {
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
 | `builder.go`：`QuerierList` / `QuerierCursor` / `QuerierExplain` / `Querier` | SOLID：**接口隔离原则（ISP）**；Go 惯用的「小接口 + 组合」 |
+| `cursor.go`：`CursorOpener[R]`、`CursorValueOverlayer` | **可选能力接口（Optional Capability Interface）**：与标准库 `io.WriterTo` / `http.Flusher` 同源，扩展 Pull 游标与游标覆盖能力而不破坏既有 `Querier[R]` / `MockQuerier[R]` |
 | `core/meta.go`：`QuerierMeta` | 同上 |
 
 ### 2.6 结构体嵌入（组合优于继承，Composition over Inheritance）
@@ -171,16 +173,16 @@ type Querier[R any] interface {
 | `builder.go`、`core/data.go`、`agg/spec.go` 中的 `Err*` | Go blog：[Working with Errors](https://go.dev/blog/go1.13-errors)；Dave Cheney 等关于哨兵错误（sentinel）与错误包装（wrapping）的讨论 |
 | `util/util.go`：`PanicToError`、`panicError.Unwrap`、`panicValueError` | 同上；通过具名错误类型保留错误链并避免 `fmt.Errorf` 反射装箱 |
 
-### 2.8 位掩码标志（Bitmask Flags）
+### 2.8 状态枚举与位掩码标志（Enum + Bitmask Flags）
 
 **定义**  
-用 `1 << iota` 让每个常量占据独立比特位，多个特征可用 `|` 组合进一个整数，用 `&` 按位检测，替代「一堆 bool 字段」的结构体，节省空间且便于整体传递与序列化。
+将**互斥生命周期阶段**收拢为单向递增枚举（`iota`），将**独立正交的布尔特征**压缩进位掩码（`1 << iota`），替代「一堆 bool 字段」的结构体——既节省对齐空间，又在类型层面消除互斥状态同时为 `true` 的非法组合。
 
 **项目中的形态**
 
 ```go
+// 1) 聚合执行计划特征位（agg/spec.go）
 type PlanFlags uint64
-
 const (
     PlanHasDistinctMetrics PlanFlags = 1 << iota
     PlanHasConditionalMetrics
@@ -189,18 +191,21 @@ const (
     // ...
 )
 
-// 组合：plan.Flags |= PlanHasDateGroups
-// 检测：plan.Has(PlanUsesMongoDistinctSet)
-func (f PlanFlags) Has(flag PlanFlags) bool {
-    return flag != 0 && f&flag == flag
-}
+// 2) Pull 游标：互斥生命周期枚举 + 正交位标志（cursor.go）
+type cursorState uint8 // Ready -> Exhausted/MissingCursor -> Done -> Closed
+type cursorFlags uint8 // SingleBatch | NeedTotal | FetchedFirst | Hooked | Released
+
+// 3) 构建器运行态：互斥查询模式枚举 + 正交临时标记（builder.go）
+type queryMode uint8         // List / Cursor / CursorPage / PITCursor
+type cursorConfigFlags uint8 // OverlaySet | FieldsAuto | Active
 ```
 
-`AnalyzeSpec` 静态分析聚合规范后，把「是否有去重指标 / 是否走 Mongo `$addToSet` / 是否需要客户端后处理」等执行特征一次性压缩进 `Plan.Flags`，供中间件与执行层按需探测；`PlanFlags` 直接作为 `Plan` 的字段随 JSON / BSON 序列化。
+`AnalyzeSpec` 静态分析聚合规范后将特征一次性压缩进 `Plan.Flags` 随 JSON/BSON 序列化；`Cursor[R]` 与 `cursorConfig` 则用 1 字节枚举 + 1 字节位掩码替代原先 6~9 个分散 `bool` 字段，且 `cursorFlags` / `cursorConfigFlags` 统一使用指针接收器避免值/指针接收器混用。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `agg/spec.go`：`PlanFlags`、`PlanFlags.Has`、`AnalyzeSpec` | Go 规范中的 [iota](https://go.dev/ref/spec#Iota)；标准库同类用法：`log.Logger` 的 flags、`os.FileMode` 位或组合；位标志（bit flags）惯用法 |
+| `agg/spec.go`：`PlanFlags`、`PlanFlags.Has`、`AnalyzeSpec` | Go 规范中的 [iota](https://go.dev/ref/spec#Iota)；标准库 `log.Logger` flags、`os.FileMode` |
+| `cursor.go`：`cursorState`、`cursorFlags`；`builder.go`：`queryMode`、`cursorConfigFlags` | 有限状态机枚举 + 位标志正交拆解；Go CodeReviewComments 关于统一接收器类型的规范 |
 
 ### 2.9 类型擦除与 `reflect.TypeFor[R]()` 复合键
 
@@ -310,24 +315,24 @@ func NewBuilder[R any](ds core.DataSource, data *core.DBProxy) Querier[R] {
 
 | 骨架步骤 | 实现位置 |
 | --- | --- |
-| 校验分页/游标 | `prepareAndValidate`、`validateInitialCursorValues` |
-| 中间件与 Hook | `middleware.go`：`executeWithMiddlewares` 等 |
+| 活动游标守卫与校验 | `cursorCfgActive`（`ErrCursorAlreadyActive`）、`prepareAndValidate`、`validateInitialCursorValues` |
+| 中间件与 Hook | `middleware.go`：`executeWithMiddlewares`、`openCursor`、`wrapCursorFetch`、`executePageWithMiddlewares` |
 | 后端查询 | 子类 `doQuery` / `doCursorQuery` |
-| 游标收尾 | `cleanupCursorQuery`（如关闭 ES PIT） |
+| 游标收尾 | `io.Closer.Close()` + `cleanupCursorQuery` + `finishCursorQuery`（含 `cursorCfgActive` 复位） |
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `builder.go`：`QueryList` / `QueryCursor` / `QueryPage` | GoF **模板方法（Template Method）** |
+| `builder.go`：`QueryList` / `OpenCursor` / `QueryCursor` / `QueryPage` | GoF **模板方法（Template Method）** |
 | `gorm_builder.go` / `mongo_builder.go` / `elasticsearch_builder.go` 的 `doQuery` 等 | 同上 |
 
 ### 3.4 门面模式（Facade）
 
 **意图**  
-`List[R]` 对外提供更业务向的 `Query` / `QueryCursor` / `QueryPage` / `Explain`，内部负责数据源选择、选项（Option）应用、作用域（Scope）、钩子（Hook）、中间件与 panic 恢复。
+`List[R]` 对外提供更业务向的 `Query` / `QueryCursor` / `OpenCursor` / `QueryPage` / `QueryPageWithPIT` / `Explain`，内部负责数据源选择、构建器隔离拷贝（`cloneQuerier`）、选项（Option）应用、作用域（Scope）、钩子（Hook）、中间件、元数据快照刷新与分层 panic 恢复。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `list.go`：`List[R]`、`NewList`、`NewListWithData` | GoF **门面（Facade）** |
+| `list.go`：`List[R]`、`NewList`、`NewListWithData`、`OpenCursor` | GoF **门面（Facade）** |
 
 ### 3.5 原型（Prototype）/ 克隆（Clone）模式
 
@@ -354,11 +359,11 @@ type Middleware[R any] func(
 ) (core.Result[R], error)
 ```
 
-`buildRunner` 在无中间件时直接短路，避免无谓的闭包分配（性能意识）。
+`buildRunner` 使用 `slices.Backward` 逆序封装洋葱链并在无中间件时直接短路；`wrapCursorFetch` 在无中间件时亦走快速路径，跳过每批的 `queryFn` 闭包与中间 `CursorPageResult` 堆分配（性能意识）。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `middleware.go`：`Middleware`、`buildRunner`、`executeWithMiddlewares` | HTTP 中间件传统（net/http、Chi、Gin）；GoF **责任链（Chain of Responsibility）**；洋葱架构（onion architecture）的管道思想 |
+| `middleware.go`：`Middleware`、`buildRunner`、`wrapCursorFetch`、`openCursor`、`executeWithMiddlewares` | HTTP 中间件传统（net/http、Chi、Gin）；GoF **责任链（Chain of Responsibility）**；洋葱架构（onion architecture）的管道思想 |
 | `middleware/cache.go`、`middleware/observability.go` | 横切关注点（AOP 思想在 Go 中的中间件表达） |
 
 ### 3.7 策略模式（Strategy）与作用域（Scope）回调
@@ -406,28 +411,28 @@ type Middleware[R any] func(
 **要点**
 
 - 支持单字段、多字段；`"+field"` / `"-field"` 表示排序方向
-- `limit+1` 探测 `hasMore`，避免额外的 COUNT
-- GORM：行值表达式（row value）等键集条件
-- MongoDB：复合 `$gt` / 方向相关比较
-- 默认决胜字段（tie-breaker）：`id` / `_id` / `_shard_doc`
+- 提供 Push（`QueryCursor`）、Pull（`OpenCursor` / `*Cursor[R]`，支持 `Next/Item`、`NextBatch/Batch` 与高水位 `CursorValues()`）和单页（`QueryPage`）三种消费入口，底层共享同一套 `Cursor[R]` 批拉取与游标推进状态机
+- 单构建器活动游标守卫：通过 `cursorCfgActive` 拦截活动游标未关闭期间的重复 `OpenCursor` / `QueryCursor` 及交错 `QueryList` / `QueryPage` / `QueryPageWithPIT`（返回 `ErrCursorAlreadyActive`）；`Clone()` 与 `List.OpenCursor` 基于隔离副本互不干扰
+- `limit+1` 探测 `hasMore`（`QueryPage`），避免额外的 COUNT；满批缺失下一页游标时同时拦截 `nil` 与空切片 `[]any{}` 返回 `ErrFetchBatchCursorMissing`
+- GORM：行值表达式（row value）等键集条件；MongoDB：复合 `$gt` / 方向相关比较；默认决胜字段（tie-breaker）：`id` / `_id` / `_shard_doc`
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `cursor.go`：解析方向、`buildCursorIterator` | **键集分页（Keyset pagination）** / 定位查找（Seek Method，参考 [Use the Index, Luke](https://use-the-index-luke.com/no-offset) 等） |
-| 各 builder 的 `doCursorQuery` | SQL / Mongo / ES 各自的 seek（向后查找）语义 |
+| `cursor.go`：解析方向、`Cursor[R]`、`CursorOpener[R]`、`CursorValueOverlayer` | **键集分页（Keyset pagination）** / 定位查找（Seek Method，参考 [Use the Index, Luke](https://use-the-index-luke.com/no-offset) 等） |
+| `builder.go`：`OpenCursor`、`QueryCursor`、`ErrCursorAlreadyActive`；各 builder 的 `doCursorQuery` | SQL / Mongo / ES 各自的 seek（向后查找）语义与单实例生命周期约束 |
 | `QueryPage` → `CursorPageResult` | App「加载更多」API 形态 |
 
 ### 4.3 Elasticsearch 的 `search_after` + 时间点快照（Point-in-Time，PIT）
 
 **要点**
 
-- 游标遍历可用 PIT 固定索引快照，降低 refresh 导致的排序漂移
+- 游标遍历在关闭分页（`needPagination=false`）或排序字段包含 `_shard_doc`（含默认自动注入 tie-breaker）时自动启用 PIT 固定索引快照，避免无 PIT 使用 `_shard_doc` 被 ES 拒绝及 refresh 导致的排序漂移
 - `QueryPageWithPIT` 返回 `ESPITPageResult`（含 `PitID`，可跨请求续查）
-- 内部自动创建 / 关闭 PIT，关闭时使用独立的超时上下文（timeout context），避免请求取消导致资源泄漏；`ElasticSearchBuilder` 同时实现 `io.Closer`（`Close()`）并在 `SetESIndex` 切换索引及 `List.QueryPage` 返回时自动回收一次性 PIT
+- 内部自动创建 / 关闭 PIT，关闭时使用独立的超时上下文（timeout context），避免请求取消导致资源泄漏；`ElasticSearchBuilder` 实现 `io.Closer`（`Close()`），`Cursor` 在自然 EOF / 出错 / `Close()` 时自动释放 PIT 并从 `Close()` 返回底层关闭错误；`SetESIndex` 切换索引及 `List.QueryPage` 返回时也会自动回收一次性 PIT
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `elasticsearch_builder.go`：`QueryPageWithPIT`、`Close`、`closePIT`、`SetPITID`、`SetPitKeepAlive` | Elasticsearch 官方 [Point in Time API](https://www.elastic.co/guide/en/elasticsearch/reference/current/point-in-time-api.html)、[search_after](https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html) |
+| `elasticsearch_builder.go`：`QueryPageWithPIT`、`hasShardDocCursorField`、`Close`、`closePITWithErr`、`SetPITID`、`SetPitKeepAlive` | Elasticsearch 官方 [Point in Time API](https://www.elastic.co/guide/en/elasticsearch/reference/current/point-in-time-api.html)、[search_after](https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html) |
 | `core/result.go`：`ESPITPageResult` | 同上 |
 | `option.go`：`WithPITID` 等 | 同上 |
 
@@ -513,17 +518,19 @@ type Middleware[R any] func(
 
 | 层级 | 行为 | 出处 |
 | --- | --- | --- |
-| `List` | `recoverListError` / `recoverCursorError` 将 panic 转为 error | `list.go` |
+| `List` 同步入口 | `recoverListError` 将构建/查询期 panic 转为 error 返回 | `list.go` |
+| `List.QueryCursor` | `wrapCursorSeqWithRecover` 仅恢复查询/中间件/钩子 panic 为产出 error，**不吞掉调用方 `for range` 循环体自身 panic** | `list.go` |
+| `List.OpenCursor` | 打开阶段由 `recoverListError` 恢复并回收隔离 `io.Closer`；拉取阶段由 `Cursor.recoverPrefix` 在 `fetchNextBatch` 中恢复写入 `cur.Err()` | `list.go`、`cursor.go` |
 | 并发工具 | `PanicToError` 捕获 panic 转为轻量 `panicError`（保留 `Unwrap()` 错误链） | `util/util.go` |
 | 观测中间件 | 记录后重新抛出，避免吞掉严重错误 | `middleware/observability.go`（及相关测试） |
 
 ### 5.7 查询元信息快照（QueryMeta）
 
-中间件通过 `GetQueryMeta()` 拿到数据源、分页、游标、分页查询标志（`IsPageQuery`）、PIT 标志、开始时间等**只读快照**（切片字段均为拷贝），无需往 context 中塞入私有键（key）。`List[R]` 内部通过 `sync.RWMutex` 保护最近一次独立查询的 `metaSnapshot`，并发调用 `Query*` 与 `GetQueryMeta` 无数据竞争。
+中间件通过 `GetQueryMeta()` 拿到数据源、分页、游标、分页查询标志（`IsPageQuery`）、PIT 标志、开始时间等**只读快照**（通过公共的 `core.CloneQueryMeta` 深拷贝切片字段），无需往 context 中塞入私有键（key）。`List[R]` 内部通过 `sync.RWMutex` 保护最近一次独立查询的 `metaSnapshot`，并在 `QueryCursor` / `OpenCursor` 流结束或关闭时刷新快照，并发调用 `Query*` 与 `GetQueryMeta` 无数据竞争。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `core/meta.go`；`builder.GetQueryMeta`；`list.go` | 避免滥用 context 传值（Go 社区惯例）；只读快照防止别名修改与并发竞争 |
+| `core/meta.go`（`CloneQueryMeta`）；`builder.GetQueryMeta`；`list.go` | 避免滥用 context 传值（Go 社区惯例）；只读快照防止别名修改与并发竞争 |
 
 ### 5.8 测试体系
 
@@ -541,20 +548,21 @@ type Middleware[R any] func(
 
 | 技巧 | 说明 | 出处 |
 | --- | --- | --- |
-| 中间件空链短路 | 无中间件时不构建闭包链 | `middleware.go` 的 `buildRunner` |
+| 中间件空链短路与无中间件游标快路径 | 无中间件时 `buildRunner` 直接短路，`wrapCursorFetch` 跳过每批闭包与 `CursorPageResult` 堆分配 | `middleware.go` 的 `buildRunner`、`wrapCursorFetch` |
+| 零协程 Pull 状态机 | `Cursor[R]` 直接按批缓冲与下标推进，避免 `iter.Pull2` 协程切换或 channel/goroutine 泄漏风险 | `cursor.go` 的 `Cursor[R]` |
 | `strings.Builder` + `Grow` | 游标 SQL 片段拼接 | `util.BuildString` |
 | `PanicToError` 避免 `fmt.Errorf` 反射装箱 | 降低 recover 路径上的分配 | `util/util.go` 注释 |
 | 游标字段解析缓存 | GORM 模式（schema）解析结果缓存 | `gorm_builder.go` 字段 `cursorFieldCache` |
 | 驱动缓冲区所有权深拷贝与复用 | `lastRaw = append(lastRaw[:0], cursor.Current...)` 既隔离 Mongo 驱动内部缓冲生命周期，又在单批次内复用同一底层数组，配合 `extractMongoCursorValues` 零反射点分提取 | `mongo_builder.go` |
 | 并发缓存按需拷贝 | `cacheFlightGroup` 领跑单调用方直接返回结果，仅对并发 `shared` 等待者反序列化/克隆独立副本，兼顾安全与热路径零额外拷贝 | `middleware/cache.go`、`middleware/aggregate_cache.go` |
 
-### 5.10 资源生命周期（PIT 关闭）
+### 5.10 资源生命周期（PIT 关闭与游标移交守卫）
 
-ES PIT 的关闭使用 `context.WithTimeout(context.Background(), ...)`，与请求上下文解耦，防止客户端取消后清理逻辑无法运行。`ElasticSearchBuilder` 实现了 `io.Closer`（`Close()`）供提前终止翻页时主动释放，`SetESIndex` 切换索引时也会清理旧 PIT，`List.QueryPage` 则在返回前自动关闭一次性构建器的内部 PIT。
+ES PIT 的关闭使用 `context.WithTimeout(context.Background(), ...)`，与请求上下文解耦，防止客户端取消后清理逻辑无法运行。`ElasticSearchBuilder` 实现了 `io.Closer`（`Close()`）供提前终止翻页时主动释放，`SetESIndex` 切换索引时也会清理旧 PIT；`Cursor[R]` 在自然 EOF、出错或显式 `Close()` 时幂等释放底层资源并复位构建器活动状态；`List.QueryPage` 在返回前自动关闭一次性构建器，而 `List.OpenCursor` 通过 `handoff` 守卫在打开失败/panic 时防御性关闭隔离的 `io.Closer`，仅在成功返回有效 `Cursor` 后将释放权移交给 `cur.Close()`。
 
 | 项目出处 | 理论/社区出处 |
 | --- | --- |
-| `elasticsearch_builder.go`：`Close`、`closePIT`；`list.go`：`QueryPage` | `context.WithoutCancel` / Background 清理模式；Go `io.Closer` 资源获取 / 释放（acquire / release） |
+| `elasticsearch_builder.go`：`Close`、`closePITWithErr`；`cursor.go`：`Cursor.Close` / `release`；`list.go`：`QueryPage`、`OpenCursor` | `context.WithoutCancel` / Background 清理模式；Go `io.Closer` 与所有权移交（RAII / handoff guard） |
 
 ---
 
@@ -563,13 +571,13 @@ ES PIT 的关闭使用 `context.WithTimeout(context.Background(), ...)`，与请
 | 类别 | 技术点                               | 主要代码 |
 | --- |--------------------------------------| --- |
 | 语言 | 自引用泛型 CRTP                      | `builder.go` |
-| 语言 | `iter.Seq2` 流式游标                 | `cursor.go` |
+| 语言 | Push (`iter.Seq2`) + 零协程 Pull 状态机 | `cursor.go` `Cursor[R]`、`builder.go` |
 | 语言 | 函数选项（Functional Options）       | `option.go` |
 | 语言 | 泛型结果抽象                         | `core/result.go` |
-| 语言 | 小接口组合                           | `builder.go` `Querier*` |
+| 语言 | 小接口组合与可选能力接口             | `builder.go` `Querier*`、`cursor.go` `CursorOpener` / `CursorValueOverlayer` |
 | 语言 | 结构体嵌入                           | `builder` / `*Builder` / `ESPITPageResult` |
 | 语言 | 哨兵错误与错误链                     | `builder.go`、`core/data.go`、`agg/spec.go` |
-| 语言 | 位掩码标志（`1 << iota`）            | `agg/spec.go` `PlanFlags` |
+| 语言 | 状态枚举 + 位掩码标志（`1 << iota`） | `agg/spec.go` `PlanFlags`、`cursor.go`、`builder.go` |
 | 语言 | 类型擦除 + `reflect.TypeFor` 复合键  | `builder_factory.go` |
 | 语言 | 带类型标签的异构 JSON 序列化         | `middleware/cache_cursor.go` |
 | 语言 | 反射类型转换安全守卫                 | `agg/gorm.go`、`agg/spec.go` |

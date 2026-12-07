@@ -22,7 +22,10 @@
 - **查询钩子**：`BeforeQueryHook` 和 `AfterQueryHook`，用于轻量级的查询前后置逻辑（上下文注入、日志记录、指标统计等）。
 - **查询元信息**：中间件可通过 `builder.GetQueryMeta()` 直接获取查询元数据——数据源类型、分页/游标信息和查询开始时间无需通过 context 注入即可获取。
 - **Dry Run / Explain**：每个构建器提供 `Explain` 方法，预览生成的查询语句（SQL、MongoDB filter、ES DSL），无需实际执行。
-- **游标分页**：内置基于游标的分页查询 `QueryCursor`，返回 Go 1.23+ `iter.Seq2` 迭代器，支持对大数据集进行内存高效的流式遍历。支持 Gorm（行值表达式）、MongoDB（`$gt` 复合条件）和 ElasticSearch（`search_after` API）。同时提供 `QueryPage` 单批次游标分页 API，返回结构化的 `core.CursorPageResult`（items + has_more + next_cursor），适用于 App "加载更多" 或 API 驱动的分页场景。在 ElasticSearch 游标场景全量数据迭代中支持 `search_after` + `Point-in-Time (PIT)` 方案，在迭代期间保持索引快照一致、避免 refresh 导致排序不稳定；可通过 `SetNeedPagination(false)` 自动启用，并用 `SetPitKeepAlive(...)` 配置保活时长。
+- **游标分页**：内置跨 Gorm（行值表达式）、MongoDB（`$gt` 复合条件）和 ElasticSearch（`search_after` API）的完整游标分页体系：
+  - `QueryCursor`：延迟初始化、可安全重复迭代的 Go 1.23+ `iter.Seq2` Push 迭代器，适合大数据集的内存高效流式遍历。
+  - `OpenCursor`：原生零协程 Pull 游标（`*Cursor[R]`），支持逐条拉取（`Next` / `Item`）与按批拉取（`NextBatch` / `Batch`）、双游标同步归并、`Total()`、`CursorValues()` 高水位断点，以及实现 `io.Closer` 的显式资源释放。
+  - `QueryPage` 与 `QueryPageWithPIT`：单批次游标分页 API，返回结构化的 `core.CursorPageResult` / `core.ESPITPageResult`（`items + has_more + next_cursor`）。在 ElasticSearch 游标场景中，关闭分页（`SetNeedPagination(false)`）或游标字段包含 `_shard_doc` 时自动启用 `search_after` + `Point-in-Time (PIT)`，并用 `SetPitKeepAlive(...)` 配置保活时长。
 - **Clone 并发分叉**：每个构建器提供 `Clone()` 方法，创建当前查询配置的独立副本——支持安全的并发分叉查询，无共享可变状态。
 - **分页控制**：支持开关分页，适用于数据导出等场景。
 - **上限总数统计**：通过 `WithTotalLimit` / `SetTotalLimit` 限制昂贵的总数统计，默认仍保持精确统计。
@@ -153,7 +156,8 @@ b := builder.NewBuilder[MyEntity](MyDataSource, data)
 - 注册表按 `(DataSource, 实体类型 R)` 组合键索引，同一自定义数据源可为多个实体类型独立注册工厂而不互相覆盖。
 - 内置数据源（`Gorm` / `MongoDB` / `ElasticSearch`）不可覆盖——`RegisterBuilder` 会 panic 保护。
 - `factory` 传 `nil` 仅删除 `(DataSource, R)` 对应的已注册工厂，便于测试复位。
-- 搭配 `QueryCursor` + `CacheMiddleware` 使用的自定义 `Querier` 应实现 `CursorValueOverlayer`，让每批游标注入 `GetQueryMeta`（见缓存章节）。
+- 搭配 `QueryCursor` / `OpenCursor` + `CacheMiddleware` 使用的自定义 `Querier` 应实现 `CursorValueOverlayer`，让每批游标注入 `GetQueryMeta`（见缓存章节）。
+- 需要支持 `List.OpenCursor` 的自定义 `Querier` 可按需实现可选能力接口 `CursorOpener[R]`（`OpenCursor(ctx) (*Cursor[R], error)`）；未实现时 `List.OpenCursor` 返回 `ErrCursorOpenerNotSupported`，不破坏既有 `Querier[R]` 实现。
 
 ### 2. 使用 List 与选项模式
 
@@ -274,7 +278,7 @@ b.SetAfterQueryHook(func(ctx context.Context, result core.Result[User], err erro
 result, err := b.QueryList(ctx)
 ```
 
-`QueryCursor` 的 `AfterQueryHook` **按批次回调**，每次只带上本批数据，全量导出不会再把整段流装进内存。`QueryList` / `QueryPage` 仍是每次调用触发一次。
+`QueryCursor` 与 `OpenCursor` 的 `AfterQueryHook` 均**按批次回调**，每次携带该批次完整的 `core.CursorPageResult` 元数据（`Items`、`Total`、`HasMore`、防御性拷贝的 `NextCursorValues`），全量导出不会把整段流装进内存。`QueryList` / `QueryPage` 仍是每次调用触发一次。
 
 ### 超时控制
 
@@ -621,15 +625,15 @@ b.Use(middleware.CacheMiddlewareWithKeyBuilder[User](cache, 5*time.Minute, MyCac
 #### 设计说明
 
 - **稳定性**：相同查询条件始终生成相同的缓存键（`encoding/json` 对 map key 按字典序排序）。
-- **隔离性**：不同的 prefix / filter / sort / pagination / extra 值会生成不同的缓存键。pagination 包含 `isPageQuery` 和 `cursorValues`，因此 `QueryPage` 的不同页与 `QueryCursor` 的不同批次均互不冲突，不会串读 `HasMore`。
+- **隔离性**：不同的 prefix / filter / sort / pagination / extra 值会生成不同的缓存键。pagination 包含 `isPageQuery` 和 `cursorValues`，因此 `QueryPage` 的不同页与 `QueryCursor` / `OpenCursor` 的不同批次均互不冲突，不会串读 `HasMore`。
 - **防御性**：对不可 JSON 序列化的值（如函数、channel）自动降级为字符串表示，避免 key 空串碰撞。
 - **兜底机制**：JSON 序列化失败时使用 `fmt.Sprintf` 格式化，确保 key 不为空。
 - **空结果缓存**：查询结果为空时仍会写入缓存，防止缓存穿透。
 - **Clone 安全**：每个 Clone 实例使用各自的 `DefaultCacheKeyBuilder`（携带独立的 `Hints`），确保无共享可变状态。
 - **类型化游标**：缓存中的 `NextCursorValues` 会保留原始 Go 类型及 MongoDB BSON 类型（`int64`、`uint32`、`time.Time`、`bson.ObjectID`、`bson.DateTime`、`bson.Decimal128`、`bson.Timestamp`、`bson.Binary`、`bson.Symbol` 等）。旧版无类型 JSON 数字在值为整数时还原为 `int64`。
-- **自定义 Querier**：`QueryCursor` 的每个批次按游标值独立缓存。自定义 `Querier` 需实现 `CursorValueOverlayer` 接口（`OverlayCursorValues`），让每批游标注入 `GetQueryMeta`；否则所有批次共用初始游标、缓存键无法按页隔离（静默降级）。
+- **自定义 Querier**：`QueryCursor` / `OpenCursor` 的每个批次按游标值独立缓存。自定义 `Querier` 需实现 `CursorValueOverlayer` 接口（`OverlayCursorValues`），让每批游标注入 `GetQueryMeta`；否则所有批次共用初始游标、缓存键无法按页隔离（静默降级）。
 
-> **注意：** `CacheMiddleware` / `CacheMiddlewareWithKeyBuilder` 会自动旁路 `ElasticSearchBuilder.QueryPageWithPIT`。PIT 页依赖持续演进的 `pit_id` 和 `cursor_values`，因此内置缓存中间件会跳过缓存读写，直接调用下一层查询处理器。其他中间件（包括 `ObservabilityMiddleware`）仍会在 PIT 查询中执行。`QueryCursor` 的每一批会按 `CursorPageResult` 缓存，命中后可以恢复 `NextCursorValues` 并继续迭代。
+> **注意：** `CacheMiddleware` / `CacheMiddlewareWithKeyBuilder` 会自动旁路 `ElasticSearchBuilder.QueryPageWithPIT`。PIT 页依赖持续演进的 `pit_id` 和 `cursor_values`，因此内置缓存中间件会跳过缓存读写，直接调用下一层查询处理器。其他中间件（包括 `ObservabilityMiddleware`）仍会在 PIT 查询中执行。`QueryCursor` 与 `OpenCursor` 的每一批都会按 `CursorPageResult` 缓存，命中后可以恢复 `NextCursorValues` 并继续迭代。
 
 ### 可观测中间件
 
@@ -721,7 +725,7 @@ func (s otelQuerySpan) EndQuery(ctx context.Context, event middleware.QueryEvent
 - 当 `Logger`、`Metrics` 和 `Tracer` 都为 nil 时，中间件会跳过可观测处理，直接调用下一层处理器。
 - 观测适配器是 best-effort 的：`Logger`、`Metrics`、`Tracer`、`AttributeProvider`、`OperationNameBuilder` 或 `ErrorClassifier` 自身 panic 时会被隔离，不会中断查询。
 - 默认 operation 名称为 `querybuilder.<DataSource>.list`、`querybuilder.<DataSource>.cursor`、`querybuilder.<DataSource>.cursor_page`（`QueryPage`）；ES PIT + `search_after` 场景为 `querybuilder.ElasticSearch.pit_cursor`。
-- `QueryCursor` 每次批量拉取会产生一个 `ResultKindCursorPage` 事件（批次携带 `NextCursorValues`，供缓存命中后续查）；`QueryPage` 和 `QueryPageWithPIT` 每次返回一页产生一个事件。
+- `QueryCursor` 与 `OpenCursor` 每次批量拉取会产生一个 `ResultKindCursorPage` 事件（批次携带 `NextCursorValues`，供缓存命中后续查）；`QueryPage` 和 `QueryPageWithPIT` 每次返回一页产生一个事件。
 - 在中间件管道启动前发生的校验/配置错误不会由该中间件发出事件。如需覆盖完整 API 入口，请在业务服务边界额外记录这些调用点错误。
 - `DefaultErrorClassifier` 会为 context 取消和超时返回稳定分类：`context_canceled`、`context_deadline_exceeded`。
 
@@ -788,7 +792,7 @@ func getMetaFromCtx(ctx context.Context) (core.QueryMeta, bool) {
 | `TotalLimit` | `uint32` | 总数统计上限，`0` 表示精确统计 |
 | `NeedPagination` | `bool` | 是否需要分页 |
 | `Fields` | `[]string` | 指定字段列表 |
-| `IsCursorQuery` | `bool` | 是否为游标查询模式（`QueryCursor` / `QueryPage` / `QueryPageWithPIT`） |
+| `IsCursorQuery` | `bool` | 是否为游标查询模式（`QueryCursor` / `OpenCursor` / `QueryPage` / `QueryPageWithPIT`） |
 | `IsPageQuery` | `bool` | 是否为单批次游标分页模式（`QueryPage` / `QueryPageWithPIT`） |
 | `IsPITQuery` | `bool` | 是否为 Elasticsearch PIT + `search_after` 查询模式 |
 | `CursorFields` | `[]string` | 游标分页排序字段列表 |
@@ -851,13 +855,14 @@ func TestListUser(t *testing.T) {
 
 ### 游标分页
 
-使用 `QueryCursor` 对大数据集进行内存高效的流式遍历。它返回 Go 1.23+ `iter.Seq2[*R, error]` 迭代器，内部自动基于游标条件分批获取数据。
+使用 `QueryCursor`（Push 迭代器）或 `OpenCursor`（Pull 游标）对大数据集进行内存高效的流式遍历，或使用 `QueryPage` 进行单批次 API 分页。
 
 **工作原理：**
 - 每批数据通过游标条件（而非 OFFSET）获取，无论数据深度如何都能保持稳定性能。
 - Gorm 使用行值表达式（`WHERE (col1, col2) > (v1, v2)`），MongoDB 使用 `$gt` 复合条件，ElasticSearch 使用 `search_after` API。
 - 游标值从每批最后一条记录中自动提取——无需手动管理游标。
 - 支持单字段和多字段游标。
+- `QueryCursor` 返回**延迟初始化、可安全重复迭代**的 Go 1.23+ `iter.Seq2[*R, error]`，底层直接委托 `OpenCursor`：仅构造而不迭代时不会修改构建器状态、也不触发钩子或申请 PIT；重复迭代同一个 `Seq2` 会各自打开新的游标流。在 `List.QueryCursor` 下，迭代期间的后端/中间件/钩子 panic 会被恢复为错误产出，而调用方循环体自身的 panic 原样穿透不吞没。
 
 #### 游标排序方向（Asc/Desc 混排）
 
@@ -891,7 +896,7 @@ b.SetCursorField("-created_at", "id") // created_at DESC, id ASC
 > ⚠️ **重要提示：** 自动追加只会注入默认字段名。  
 > 你仍需确保该字段在模型/索引中真实可用且可排序：
 > - 对 Gorm/SQL，如果模型或表中不存在可排序的 `id` 列，执行查询时会返回 SQL 错误。
-> - 对 ElasticSearch，`_shard_doc` 更适合 PIT/search 场景下的稳定深分页；若需要严格业务排序，建议显式设置业务排序字段 + 唯一 tie-breaker。
+> - 对 ElasticSearch，`_shard_doc` 仅在 Point-in-Time（PIT）上下文有效——只要游标字段包含 `_shard_doc`（无论是自动注入还是显式声明），即便 `needPagination=true`，QueryBuilder 也会自动启用 PIT 并在游标结束或关闭时释放。若需要严格业务排序，仍建议显式设置业务排序字段 + 唯一 tie-breaker。
 
 #### 直接使用构建器
 
@@ -1134,20 +1139,22 @@ result, err := list.Query(ctx,
 - MongoDB 使用 `CountDocuments` 的 `CountOptions.Limit`。
 - ElasticSearch 使用 `size=0` 配合 `track_total_hits=n`。
 
-该选项适用于 `QueryList`、`QueryCursor` 首批次总数、`QueryPage` 和 `QueryPageWithPIT`。
+该选项适用于 `QueryList`、`QueryCursor` / `OpenCursor` 首批次总数、`QueryPage` 和 `QueryPageWithPIT`。
 
 #### QueryPage（单批次游标分页）
 
 `QueryPage` 是专为单批次游标分页设计的 API，返回结构化的 `core.CursorPageResult` —— 适用于 App "加载更多" 或 API 驱动的分页场景，一次调用即可获得 `items + next_cursor + has_more`。
 
-**与 `QueryCursor` 的核心区别：**
+**`QueryCursor`、`OpenCursor` 与 `QueryPage` 的核心区别：**
 
-| 维度 | `QueryCursor` | `QueryPage` |
-|------|--------------|-------------|
-| 返回类型 | `iter.Seq2[*R, error]`（迭代器） | `*core.CursorPageResult[R]`（结构体） |
-| 使用场景 | 全量遍历 / 流式处理 | 单页获取 |
-| HasMore 检测 | 隐式（空批次 = 结束） | 显式（`limit+1` 探测） |
-| 游标管理 | 自动（内部维护） | 手动（调用方持久化 `NextCursorValues`） |
+| 维度 | `QueryCursor`（Push） | `OpenCursor`（Pull） | `QueryPage`（单页） |
+|------|----------------------|----------------------|---------------------|
+| 返回类型 | `iter.Seq2[*R, error]` | `(*Cursor[R], error)` | `(*core.CursorPageResult[R], error)` |
+| 消费方式 | `for item, err := range ...` | `Next/Item` 或 `NextBatch/Batch` | 每次调用拉取一页 |
+| 适用场景 | 简单全量遍历 / 流式处理 | 批量写入、断点续查、双游标归并、显式处理 `Close()` 错误 | App「加载更多」/ 无状态 API 分页 |
+| 元信息访问 | 通过 `AfterQueryHook` / 中间件 | 直接读取 `Total()` 与 `CursorValues()` 高水位 | 直接读取 `CursorPageResult` 字段 |
+| HasMore 检测 | 隐式（尾批 / 空批次 = 结束） | 隐式（尾批 / 空批次 = 结束） | 显式（`limit+1` 探测） |
+| 游标管理 | 自动（内部维护） | 自动推进 + 通过 `CursorValues()` 读取断点 | 手动（调用方持久化 `NextCursorValues`） |
 
 **`core.CursorPageResult` 结构：**
 
@@ -1253,6 +1260,95 @@ page, err := b.QueryPage(ctx)
 未设置 `SetCursorValue` 时，`QueryPage` 与 GORM / MongoDB 一样，可以把 `SetStart` 当作单字段数值游标。
 
 > **注意：** 如果需要显式控制 PIT（例如跨请求分页、客户端管理 PIT ID 的场景），请使用 `QueryPageWithPIT` —— 参见下方 [ElasticSearch 跨请求分页](#elasticsearch-跨请求分页pit--search_after) 章节。
+
+#### OpenCursor（Pull 模式游标迭代器）
+
+`OpenCursor` 返回原生零协程 Pull 游标（`*Cursor[R]`），内部采用纯状态机实现（无后台 goroutine，也无 `iter.Pull2` 协程切换开销）。内置的 `GormBuilder`、`MongoBuilder`、`ElasticSearchBuilder` 均实现了可选能力接口 `CursorOpener[R]`，`List.OpenCursor` 则提供一致的选项模式门面。
+
+**核心能力与契约：**
+- **双消费模式**：支持逐条拉取（`Next()` + `Item()`）与按批拉取（`NextBatch()` + `Batch()`）。若通过 `Next()` 仅消费了当前批的部分记录后切到 `NextBatch()`，会先交出当前批剩余未消费记录，不丢不重。
+- **直接访问元信息与断点**：`Total()` 在 `needTotal=true` 时返回首批次统计总数（结束后保持不变），在 `needTotal=false` 时返回最近一批记录数；`CursorValues()` 返回当前批游标值的防御性拷贝，并在自然结束或尾批缺少 sort 值时保留高水位断点。
+- **显式资源生命周期（`io.Closer`）**：`OpenCursor` 成功后应立即 `defer cur.Close()`。自然到达 EOF 或发生迭代错误时也会立即自动释放后端资源（如 ElasticSearch PIT）并恢复构建器状态。`Close()` 幂等且首次调用返回底层关闭错误；`Err()` 返回迭代期首个错误（`Close()` 不会清除已记录的 `Err()`）。
+- **nil 与零值安全**：对 `nil` `*Cursor[R]` 或零值 `Cursor[R]{}` 调用任意方法均为安全无操作。
+- **单构建器单活动游标约束**：同一构建器实例同一时刻仅允许存在一个活动游标；在活动游标结束或 `Close()` 之前，重复调用 `OpenCursor` / `QueryCursor` 或交错执行 `QueryList` / `QueryPage` / `QueryPageWithPIT` 均会返回 `ErrCursorAlreadyActive`。需要并发或双游标交错拉取时，请使用 `Clone()` 或 `List.OpenCursor`（每次基于隔离副本）。
+
+##### 逐条与按批拉取
+
+```go
+b := builder.NewGormBuilder[User](builder.NewDBProxyWithAdapters(builder.NewGormAdapter(db)))
+b.SetFilter(func(db *gorm.DB) *gorm.DB {
+    return db.Where("status = ?", 1)
+}).SetCursorField("id").
+    SetLimit(100).
+    SetNeedPagination(false).
+    SetNeedTotal(true)
+
+cur, err := b.OpenCursor(ctx)
+if err != nil {
+    return err
+}
+defer func() { _ = cur.Close() }()
+
+// 按批拉取（也可使用 cur.Next() / cur.Item() 逐条拉取）
+for cur.NextBatch() {
+    batch := cur.Batch()
+    if err := bulkWrite(ctx, batch); err != nil {
+        return err // defer cur.Close() 会立即释放后端资源
+    }
+    saveCheckpoint(cur.CursorValues()) // 记录当前批高水位游标
+}
+if err := cur.Err(); err != nil {
+    return err
+}
+// 到达 EOF 后仍可读取 cur.Total() 与 cur.CursorValues()
+```
+
+##### 通过 `List.OpenCursor` 进行双游标同步归并
+
+当需要在单个 goroutine 内协调推进多个流时（Push `iter.Seq2` 无法直接表达），Pull 游标非常自然：
+
+```go
+userCur, err := userList.OpenCursor(ctx,
+    builder.WithCursorField("id"),
+    builder.WithLimit(100),
+    builder.WithNeedPagination(false),
+    builder.WithNeedTotal(false),
+)
+if err != nil {
+    return err
+}
+defer func() { _ = userCur.Close() }()
+
+orderCur, err := orderList.OpenCursor(ctx,
+    builder.WithCursorField("customer_id", "id"),
+    builder.WithLimit(100),
+    builder.WithNeedPagination(false),
+    builder.WithNeedTotal(false),
+)
+if err != nil {
+    return err
+}
+defer func() { _ = orderCur.Close() }()
+
+hasUser, hasOrder := userCur.Next(), orderCur.Next()
+for hasUser && hasOrder {
+    u, o := userCur.Item(), orderCur.Item()
+    switch {
+    case uint64(u.ID) == o.CustomerID:
+        handleMatch(u, o)
+        hasOrder = orderCur.Next()
+    case uint64(u.ID) < o.CustomerID:
+        hasUser = userCur.Next()
+    default:
+        hasOrder = orderCur.Next()
+    }
+}
+if err := errors.Join(userCur.Err(), orderCur.Err()); err != nil {
+    return err
+}
+```
+
+完整可运行示例参见 [examples/cursor-pull/main.go](../examples/cursor-pull/main.go)。
 
 #### 提前终止
 
@@ -1584,7 +1680,7 @@ statement, err := query.Explain(ctx)
 | `SetCursorField(fields...)` | 设置游标分页排序字段 |
 | `SetCursorValue(values...)` | 设置游标初始值（用于从指定位置恢复遍历） |
 | `QueryList(ctx)` | 执行查询，返回 `*core.ListResult` |
-| `QueryCursor(ctx)` | 执行游标分页查询，返回 `iter.Seq2` 迭代器 |
+| `QueryCursor(ctx)` | 执行游标分页查询，返回延迟初始化、可重复迭代的 `iter.Seq2` 迭代器 |
 | `QueryPage(ctx)` | 执行单批次游标分页查询，返回 `*core.CursorPageResult`（items + has_more + next_cursor） |
 
 ### 构建器专属方法
@@ -1594,12 +1690,26 @@ statement, err := query.Explain(ctx)
 | `SetFilter(...)` | 所有构建器 | 设置数据源专属过滤条件 |
 | `SetSort(...)` | 所有构建器 | 设置数据源专属排序条件 |
 | `Clone()` | 所有构建器 | 创建独立副本，用于并发分叉查询 |
+| `OpenCursor(ctx)` | 所有构建器（`CursorOpener[R]`） | 打开 Pull 模式游标 `*Cursor[R]`（亦可通过 `List.OpenCursor` 调用） |
 | `SetESIndex(index)` | `ElasticSearchBuilder` | 设置/修改 ES 索引名（切换索引时自动关闭旧内部 PIT） |
 | `SetPitKeepAlive(keepAlive)` | `ElasticSearchBuilder` | 设置 PIT（Point-in-Time）保活时长 |
 | `SetPITID(pitID)` | `ElasticSearchBuilder` | 设置 PIT ID，用于跨请求分页续查 |
 | `QueryPageWithPIT(ctx)` | `ElasticSearchBuilder` | 执行基于 PIT 的单批次分页查询，返回 `*core.ESPITPageResult` |
 | `Close()` | `ElasticSearchBuilder` | 幂等关闭 `QueryPage` 保留的内部 PIT（实现 `io.Closer`） |
 | `Explain(ctx)` | 所有构建器 | 预览生成的查询语句（Dry Run） |
+
+### Cursor[R] 方法（Pull 游标）
+
+| 方法 | 说明 |
+|------|------|
+| `Next() bool` | 推进到下一条记录，当前批缓冲耗尽时自动按游标拉取下一批 |
+| `Item() *R` | 返回最近一次 `Next()` 定位的记录（未调用 `Next()`、调用 `NextBatch()`、EOF 或 `Close()` 后返回 `nil`） |
+| `NextBatch() bool` | 推进到下一批记录（若此前 `Next()` 仅消费了本批部分记录，会先返回剩余未消费尾部） |
+| `Batch() []*R` | 返回最近一次 `NextBatch()` 定位的批次切片（未调用 `NextBatch()`、调用 `Next()`、EOF 或 `Close()` 后返回 `nil`） |
+| `Total() int64` | `needTotal=true` 时返回首批次统计总数（EOF 后保持）；`needTotal=false` 时返回最近一批记录数 |
+| `CursorValues() []any` | 返回最近一次非空批次末条游标值的防御性拷贝（EOF 后保留高水位断点） |
+| `Err() error` | 返回迭代期间遇到的首个错误（`Close()` 不清除已记录错误；关闭期错误由 `Close()` 返回） |
+| `Close() error` | 幂等释放后端资源与构建器临时游标状态（实现 `io.Closer`）；首次调用返回关闭期错误 |
 
 ### List 查询选项
 

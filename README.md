@@ -22,7 +22,10 @@ A Go library for building type-safe list queries across multiple data sources. L
 - **Query Hooks**: `BeforeQueryHook` and `AfterQueryHook` for lightweight pre/post query logic (context injection, logging, metrics, etc.).
 - **Query Meta**: Middleware can access `QueryMeta` directly via `builder.GetQueryMeta()` — data source type, pagination/cursor info, and query start time are available without context injection.
 - **Dry Run / Explain**: Each builder provides an `Explain` method to preview the generated query (SQL, MongoDB filter, ES DSL) without executing it.
-- **Cursor Pagination**: Built-in cursor-based pagination with `QueryCursor`, returning Go 1.23+ `iter.Seq2` iterators for memory-efficient streaming over large datasets. Supports Gorm (row value expressions), MongoDB (`$gt` compound conditions), and ElasticSearch (`search_after` API). Also provides `QueryPage` for single-batch cursor pagination, returning a structured `core.CursorPageResult` (items + has_more + next_cursor) — ideal for App "load more" or API-driven pagination. Supports the `search_after` + `Point-in-Time (PIT)` approach for full data iteration in ElasticSearch cursor scenarios, ensuring index snapshot consistency during iteration and avoiding unstable sorting caused by refresh operations. It can be automatically enabled via `SetNeedPagination(false)`, with the keep-alive duration configurable through `SetPitKeepAlive(...)`.
+- **Cursor Pagination**: Built-in cursor-based pagination across Gorm (row value expressions), MongoDB (`$gt` compound conditions), and ElasticSearch (`search_after` API):
+  - `QueryCursor`: Lazy, re-iterable Go 1.23+ `iter.Seq2` Push iterator for memory-efficient streaming over large datasets.
+  - `OpenCursor`: Native zero-goroutine Pull cursor (`*Cursor[R]`) supporting item-by-item (`Next` / `Item`) and batch-by-batch (`NextBatch` / `Batch`) consumption, lockstep multi-cursor joins, `Total()`, `CursorValues()` high-water checkpoints, and `io.Closer` resource cleanup.
+  - `QueryPage` & `QueryPageWithPIT`: Single-batch cursor pagination returning structured `core.CursorPageResult` / `core.ESPITPageResult` (`items + has_more + next_cursor`). ElasticSearch `search_after` + `Point-in-Time (PIT)` is automatically enabled when pagination is disabled (`SetNeedPagination(false)`) or whenever `_shard_doc` is used as a cursor field, with configurable `SetPitKeepAlive(...)`.
 - **Clone for Concurrent Forking**: Each builder provides a `Clone()` method to create an independent copy of the current query configuration — enabling safe concurrent forked queries without shared state.
 - **Pagination Control**: Toggle pagination on/off — useful for data export scenarios.
 - **Bounded Total Count**: Cap expensive total-count queries with `WithTotalLimit` / `SetTotalLimit` while keeping exact counting as the default.
@@ -153,7 +156,8 @@ b := builder.NewBuilder[MyEntity](MyDataSource, data)
 - Registrations are keyed by `(DataSource, entity type R)`, so the same custom data source can register separate factories for multiple entity types without overwriting each other.
 - Built-in sources (`Gorm` / `MongoDB` / `ElasticSearch`) cannot be overridden — `RegisterBuilder` panics to protect them.
 - Passing `factory == nil` deletes the registration for `(DataSource, R)` only, useful for test cleanup.
-- A custom `Querier` used with `QueryCursor` + `CacheMiddleware` should implement `CursorValueOverlayer` so each batch's cursor is injected into `GetQueryMeta` (see Cache section).
+- A custom `Querier` used with `QueryCursor` / `OpenCursor` + `CacheMiddleware` should implement `CursorValueOverlayer` so each batch's cursor is injected into `GetQueryMeta` (see Cache section).
+- A custom `Querier` that wants to support `List.OpenCursor` can implement the optional capability interface `CursorOpener[R]` (`OpenCursor(ctx) (*Cursor[R], error)`); otherwise `List.OpenCursor` returns `ErrCursorOpenerNotSupported` without breaking existing `Querier[R]` implementations.
 
 ### 2. Using List with Options Pattern
 
@@ -274,7 +278,7 @@ b.SetAfterQueryHook(func(ctx context.Context, result core.Result[User], err erro
 result, err := b.QueryList(ctx)
 ```
 
-`QueryCursor` invokes `AfterQueryHook` **once per fetched batch** with that batch's items only, so full-table export does not buffer the entire stream. `QueryList` / `QueryPage` still invoke it once per call.
+`QueryCursor` and `OpenCursor` invoke `AfterQueryHook` **once per fetched batch** with that batch's `core.CursorPageResult` metadata (`Items`, `Total`, `HasMore`, defensive-copied `NextCursorValues`), so full-table export never buffers the entire stream. `QueryList` / `QueryPage` still invoke it once per call.
 
 ### Timeout Control
 
@@ -623,15 +627,15 @@ b.Use(middleware.CacheMiddlewareWithKeyBuilder[User](cache, 5*time.Minute, MyCac
 #### Key Stability & Isolation Guarantees
 
 - **Stable**: Same inputs always produce the same key (`encoding/json` sorts map keys lexicographically, ensuring deterministic serialization + SHA-256).
-- **Isolated**: Different prefix / filter / sort / pagination / extra values produce different keys. Pagination includes `isPageQuery` and `cursorValues`, so `QueryPage` pages and `QueryCursor` batches never collide or poison each other's `HasMore` state.
+- **Isolated**: Different prefix / filter / sort / pagination / extra values produce different keys. Pagination includes `isPageQuery` and `cursorValues`, so `QueryPage` pages and `QueryCursor` / `OpenCursor` batches never collide or poison each other's `HasMore` state.
 - **Defensive**: Non-serializable values (functions, channels) are gracefully degraded to string representations, avoiding empty-key collisions.
 - **Fallback**: Falls back to `fmt.Sprintf` formatting when JSON serialization fails, ensuring the key is never empty.
 - **Empty-result caching**: Empty query results are still cached to prevent cache penetration.
 - **Clone-safe**: Each Clone instance uses its own `DefaultCacheKeyBuilder` with independent `Hints`, ensuring no shared mutable state.
 - **Typed cursors**: Cached `NextCursorValues` keep their original Go and MongoDB BSON types (`int64`, `uint32`, `time.Time`, `bson.ObjectID`, `bson.DateTime`, `bson.Decimal128`, `bson.Timestamp`, `bson.Binary`, `bson.Symbol`, …). Legacy untyped JSON numbers restore as `int64` when they are whole numbers.
-- **Custom Querier**: `QueryCursor` batches are cached per cursor value. A custom `Querier` must implement the `CursorValueOverlayer` interface (`OverlayCursorValues`) so each batch's cursor is injected into `GetQueryMeta`; otherwise all batches share the initial cursor and cache keys are not isolated by page (silent degradation).
+- **Custom Querier**: `QueryCursor` / `OpenCursor` batches are cached per cursor value. A custom `Querier` must implement the `CursorValueOverlayer` interface (`OverlayCursorValues`) so each batch's cursor is injected into `GetQueryMeta`; otherwise all batches share the initial cursor and cache keys are not isolated by page (silent degradation).
 
-> **Note:** `CacheMiddleware` / `CacheMiddlewareWithKeyBuilder` automatically bypass `ElasticSearchBuilder.QueryPageWithPIT`. PIT pages depend on evolving `pit_id` and `cursor_values`, so the built-in cache middleware skips cache read/write and calls the next query handler directly. Other middleware, including `ObservabilityMiddleware`, still runs for PIT queries. `QueryCursor` batches are cached as `CursorPageResult` so a hit can restore `NextCursorValues` and continue iteration.
+> **Note:** `CacheMiddleware` / `CacheMiddlewareWithKeyBuilder` automatically bypass `ElasticSearchBuilder.QueryPageWithPIT`. PIT pages depend on evolving `pit_id` and `cursor_values`, so the built-in cache middleware skips cache read/write and calls the next query handler directly. Other middleware, including `ObservabilityMiddleware`, still runs for PIT queries. `QueryCursor` and `OpenCursor` batches are cached as `CursorPageResult` so a hit can restore `NextCursorValues` and continue iteration.
 
 ### Observability Middleware
 
@@ -723,7 +727,7 @@ Behavior notes:
 - When `Logger`, `Metrics`, and `Tracer` are all nil, the middleware bypasses observability work and calls the next handler directly.
 - Observer adapters are best-effort: panics from `Logger`, `Metrics`, `Tracer`, `AttributeProvider`, `OperationNameBuilder`, or `ErrorClassifier` are isolated and do not interrupt the query.
 - Default operation names are `querybuilder.<DataSource>.list`, `querybuilder.<DataSource>.cursor`, `querybuilder.<DataSource>.cursor_page` for `QueryPage`, and `querybuilder.ElasticSearch.pit_cursor` for PIT + `search_after`.
-- `QueryCursor` emits one event per fetched batch as `ResultKindCursorPage` (the batch carries `NextCursorValues` for cache resume). `QueryPage` and `QueryPageWithPIT` emit one event per returned page.
+- `QueryCursor` and `OpenCursor` emit one event per fetched batch as `ResultKindCursorPage` (the batch carries `NextCursorValues` for cache resume). `QueryPage` and `QueryPageWithPIT` emit one event per returned page.
 - Validation/configuration errors that happen before the middleware pipeline starts are not emitted by this middleware. If you need full API-entry observability, record those call-site errors at your service boundary as well.
 - `DefaultErrorClassifier` returns stable names for context cancellation and deadline errors: `context_canceled` and `context_deadline_exceeded`.
 
@@ -790,7 +794,7 @@ This approach is safe for `Clone` scenarios because each clone's middleware pipe
 | `TotalLimit` | `uint32` | Total count cap; `0` means exact count |
 | `NeedPagination` | `bool` | Whether pagination is enabled |
 | `Fields` | `[]string` | Field projection list |
-| `IsCursorQuery` | `bool` | Whether this is a cursor query (`QueryCursor` / `QueryPage` / `QueryPageWithPIT`) |
+| `IsCursorQuery` | `bool` | Whether this is a cursor query (`QueryCursor` / `OpenCursor` / `QueryPage` / `QueryPageWithPIT`) |
 | `IsPageQuery` | `bool` | Whether this is a single-batch page query (`QueryPage` / `QueryPageWithPIT`) |
 | `IsPITQuery` | `bool` | Whether this is an Elasticsearch PIT + `search_after` query |
 | `CursorFields` | `[]string` | Cursor pagination sort fields |
@@ -853,13 +857,14 @@ func TestListUser(t *testing.T) {
 
 ### Cursor Pagination
 
-Use `QueryCursor` for memory-efficient streaming over large datasets. It returns a Go 1.23+ `iter.Seq2[*R, error]` iterator that fetches data in batches internally using cursor-based pagination.
+Use `QueryCursor` (Push iterator) or `OpenCursor` (Pull cursor) for memory-efficient streaming over large datasets, or `QueryPage` for single-batch API pagination.
 
 **How it works:**
 - Each batch is fetched using cursor conditions (not OFFSET), ensuring consistent performance regardless of data depth.
 - Gorm uses row value expressions (`WHERE (col1, col2) > (v1, v2)`), MongoDB uses `$gt` compound conditions, and ElasticSearch uses the `search_after` API.
 - Cursor values are automatically extracted from the last record of each batch — no manual cursor management needed.
 - Supports single-field and multi-field cursors.
+- `QueryCursor` returns a **lazy, re-iterable** Go 1.23+ `iter.Seq2[*R, error]` backed directly by `OpenCursor`: creating an un-iterated `Seq2` neither mutates builder state nor triggers hooks/PIT allocation, and iterating the same `Seq2` again starts a fresh cursor. Under `List.QueryCursor`, backend/middleware/hook panics during iteration are recovered as yielded errors while panics in the caller's loop body propagate untouched.
 
 #### Cursor Sort Direction (ASC/DESC Mixed)
 
@@ -893,7 +898,7 @@ This keeps cursor pagination deterministic and avoids missing cursor-field confi
 > ⚠️ **Important:** auto-append only injects the default field name.  
 > You must ensure that field is actually sortable/available in your model/index:
 > - For Gorm/SQL, if the model/table does not expose a sortable `id` column, query execution will return a SQL error.
-> - For ElasticSearch, `_shard_doc` is mainly intended for stable deep pagination in PIT/search context; for strict business ordering, still prefer explicit business sort fields + unique tie-breaker.
+> - For ElasticSearch, `_shard_doc` is only valid in a Point-in-Time (PIT) context — whenever `_shard_doc` is present in cursor fields (auto-injected or explicit), QueryBuilder automatically enables PIT even when `needPagination=true`, and releases it when the cursor finishes or closes. For strict business ordering, still prefer explicit business sort fields + unique tie-breaker.
 
 #### Direct Builder Usage
 
@@ -1136,20 +1141,22 @@ The default `totalLimit=0` preserves exact-count behavior. When capped counting 
 - MongoDB uses `CountDocuments` with `CountOptions.Limit`.
 - ElasticSearch uses `size=0` with `track_total_hits=n`.
 
-This option applies to `QueryList`, `QueryCursor` first-batch totals, `QueryPage`, and `QueryPageWithPIT`.
+This option applies to `QueryList`, `QueryCursor` / `OpenCursor` first-batch totals, `QueryPage`, and `QueryPageWithPIT`.
 
 #### QueryPage (Single-Batch Cursor Pagination)
 
 `QueryPage` is a dedicated API for single-batch cursor pagination that returns a structured `core.CursorPageResult` — ideal for App-style "load more" or API-driven pagination where you need `items + next_cursor + has_more` in one call.
 
-**Key differences from `QueryCursor`:**
+**Key differences between `QueryCursor`, `OpenCursor`, and `QueryPage`:**
 
-| Aspect | `QueryCursor` | `QueryPage` |
-|--------|--------------|-------------|
-| Return type | `iter.Seq2[*R, error]` (iterator) | `*core.CursorPageResult[R]` (struct) |
-| Use case | Full traversal / streaming | Single-page fetch |
-| HasMore detection | Implicit (empty batch = done) | Explicit (`limit+1` probing) |
-| Cursor management | Automatic (internal) | Manual (caller persists `NextCursorValues`) |
+| Aspect | `QueryCursor` (Push) | `OpenCursor` (Pull) | `QueryPage` (Single Page) |
+|--------|----------------------|---------------------|---------------------------|
+| Return type | `iter.Seq2[*R, error]` | `(*Cursor[R], error)` | `(*core.CursorPageResult[R], error)` |
+| Consumption style | `for item, err := range ...` | `Next/Item` or `NextBatch/Batch` | One page per call |
+| Use case | Simple full traversal / streaming | Batch processing, checkpoint resume, multi-cursor merge join, explicit `Close()` error handling | App "load more" / stateless API pagination |
+| Metadata access | Via `AfterQueryHook` / middleware | Direct `Total()` & `CursorValues()` high-water mark | Direct fields on `CursorPageResult` |
+| HasMore detection | Implicit (tail / empty batch = done) | Implicit (tail / empty batch = done) | Explicit (`limit+1` probing) |
+| Cursor management | Automatic (internal) | Automatic + readable checkpoint via `CursorValues()` | Manual (caller persists `NextCursorValues`) |
 
 **`core.CursorPageResult` structure:**
 
@@ -1256,6 +1263,95 @@ page, err := b.QueryPage(ctx)
 `QueryPage` also honors `SetStart` as a single-field numeric cursor, same as GORM and MongoDB, when `SetCursorValue` is not set.
 
 > **Note:** For scenarios where you need explicit PIT control (e.g., cross-request pagination with client-managed PIT ID), use `QueryPageWithPIT` instead — see [Elasticsearch Cross-Request Pagination](#elasticsearch-cross-request-pagination-pit--search_after) below.
+
+#### OpenCursor (Pull Cursor Iterator)
+
+`OpenCursor` returns a native, zero-goroutine Pull cursor (`*Cursor[R]`) implemented as a pure state machine (no `iter.Pull2` coroutine overhead). All built-in builders (`GormBuilder`, `MongoBuilder`, `ElasticSearchBuilder`) implement the optional `CursorOpener[R]` capability interface, and `List.OpenCursor` provides the same options-pattern facade.
+
+**Key capabilities & guarantees:**
+- **Dual consumption modes**: pull one record at a time (`Next()` + `Item()`) or a full batch at a time (`NextBatch()` + `Batch()`). Mixing `Next()` followed by `NextBatch()` yields the remaining unconsumed tail of the current batch first — zero dropped or duplicated items.
+- **Direct metadata & checkpoints**: `Total()` exposes the first-batch count (when `needTotal=true`, preserved after EOF) or current batch length (when `needTotal=false`); `CursorValues()` returns a defensive copy of the latest non-empty cursor values and preserves the high-water mark even after EOF or a trailing batch without sort values.
+- **Explicit resource lifecycle (`io.Closer`)**: always `defer cur.Close()` right after `OpenCursor`. Natural EOF or an iteration error also auto-releases backend resources (such as ElasticSearch PIT) and restores builder state immediately. `Close()` is idempotent and surfaces any underlying resource-close error on the first call, while `Err()` reports iteration errors (`Close()` never clears an already-recorded `Err()`).
+- **Nil & zero-value safe**: calling any method on a `nil` `*Cursor[R]` or zero-value `Cursor[R]{}` is a safe no-op.
+- **Single active cursor per builder**: a builder instance allows at most one active cursor at a time. Opening another cursor (`OpenCursor` / `QueryCursor`) or interleaving `QueryList` / `QueryPage` / `QueryPageWithPIT` on the same builder before the active cursor finishes or closes returns `ErrCursorAlreadyActive`. Use `Clone()` or `List.OpenCursor` (which clones built-in builders per call) when consuming multiple cursors concurrently or in lockstep.
+
+##### Item-by-Item & Batch-by-Batch Pulling
+
+```go
+b := builder.NewGormBuilder[User](builder.NewDBProxyWithAdapters(builder.NewGormAdapter(db)))
+b.SetFilter(func(db *gorm.DB) *gorm.DB {
+    return db.Where("status = ?", 1)
+}).SetCursorField("id").
+    SetLimit(100).
+    SetNeedPagination(false).
+    SetNeedTotal(true)
+
+cur, err := b.OpenCursor(ctx)
+if err != nil {
+    return err
+}
+defer func() { _ = cur.Close() }()
+
+// Pull batch by batch (or use cur.Next() / cur.Item() for single records)
+for cur.NextBatch() {
+    batch := cur.Batch()
+    if err := bulkWrite(ctx, batch); err != nil {
+        return err // defer cur.Close() releases backend resources immediately
+    }
+    saveCheckpoint(cur.CursorValues()) // high-water cursor of current batch
+}
+if err := cur.Err(); err != nil {
+    return err
+}
+// cur.Total() and cur.CursorValues() remain readable after EOF
+```
+
+##### Lockstep Multi-Cursor Merge Join via `List.OpenCursor`
+
+Pull cursors shine when coordinating multiple streams in a single goroutine (something Push `iter.Seq2` cannot express directly):
+
+```go
+userCur, err := userList.OpenCursor(ctx,
+    builder.WithCursorField("id"),
+    builder.WithLimit(100),
+    builder.WithNeedPagination(false),
+    builder.WithNeedTotal(false),
+)
+if err != nil {
+    return err
+}
+defer func() { _ = userCur.Close() }()
+
+orderCur, err := orderList.OpenCursor(ctx,
+    builder.WithCursorField("customer_id", "id"),
+    builder.WithLimit(100),
+    builder.WithNeedPagination(false),
+    builder.WithNeedTotal(false),
+)
+if err != nil {
+    return err
+}
+defer func() { _ = orderCur.Close() }()
+
+hasUser, hasOrder := userCur.Next(), orderCur.Next()
+for hasUser && hasOrder {
+    u, o := userCur.Item(), orderCur.Item()
+    switch {
+    case uint64(u.ID) == o.CustomerID:
+        handleMatch(u, o)
+        hasOrder = orderCur.Next()
+    case uint64(u.ID) < o.CustomerID:
+        hasUser = userCur.Next()
+    default:
+        hasOrder = orderCur.Next()
+    }
+}
+if err := errors.Join(userCur.Err(), orderCur.Err()); err != nil {
+    return err
+}
+```
+
+See [examples/cursor-pull/main.go](examples/cursor-pull/main.go) for a runnable end-to-end demo.
 
 #### Early Termination
 
@@ -1587,7 +1683,7 @@ For distinct counts and sums, GORM emits `COUNT(DISTINCT field)` or `SUM(DISTINC
 | `SetCursorField(fields...)` | Set cursor pagination sort fields |
 | `SetCursorValue(values...)` | Set initial cursor values (for resuming from a specific position) |
 | `QueryList(ctx)` | Execute the query, returns `*core.ListResult` |
-| `QueryCursor(ctx)` | Execute cursor pagination query, returns `iter.Seq2` iterator |
+| `QueryCursor(ctx)` | Execute cursor pagination query, returns lazy, re-iterable `iter.Seq2` iterator |
 | `QueryPage(ctx)` | Execute single-batch cursor pagination, returns `*core.CursorPageResult` (items + has_more + next_cursor) |
 
 ### Builder-Specific Methods
@@ -1597,12 +1693,26 @@ For distinct counts and sums, GORM emits `COUNT(DISTINCT field)` or `SUM(DISTINC
 | `SetFilter(...)` | All builders | Set data source specific filter |
 | `SetSort(...)` | All builders | Set data source specific sort |
 | `Clone()` | All builders | Create an independent copy for concurrent forking |
+| `OpenCursor(ctx)` | All builders (`CursorOpener[R]`) | Open a Pull-mode `*Cursor[R]` iterator (also available via `List.OpenCursor`) |
 | `SetESIndex(index)` | `ElasticSearchBuilder` | Set/change ES index name (closes any stale internal PIT when switching indices) |
 | `SetPitKeepAlive(keepAlive)` | `ElasticSearchBuilder` | Set PIT (Point-in-Time) keep-alive duration |
 | `SetPITID(pitID)` | `ElasticSearchBuilder` | Set PIT ID for cross-request pagination resumption |
 | `QueryPageWithPIT(ctx)` | `ElasticSearchBuilder` | Execute single-batch PIT-based pagination, returns `*core.ESPITPageResult` |
 | `Close()` | `ElasticSearchBuilder` | Idempotently close any internal PIT retained by `QueryPage` (`io.Closer`) |
 | `Explain(ctx)` | All builders | Preview generated query (Dry Run) |
+
+### Cursor[R] Methods (Pull Cursor)
+
+| Method | Description |
+|--------|-------------|
+| `Next() bool` | Advance to the next record, automatically fetching the next batch when the current buffer is exhausted |
+| `Item() *R` | Return the record positioned by the most recent `Next()` (or `nil` before first `Next()`, after `NextBatch()`, at EOF, or after `Close()`) |
+| `NextBatch() bool` | Advance to the next batch (if `Next()` partially consumed the current batch, yields its remaining tail first) |
+| `Batch() []*R` | Return the batch slice positioned by the most recent `NextBatch()` (or `nil` before first `NextBatch()`, after `Next()`, at EOF, or after `Close()`) |
+| `Total() int64` | Return first-batch total count when `needTotal=true` (preserved through EOF), or latest batch length when `needTotal=false` |
+| `CursorValues() []any` | Return a defensive copy of the latest non-empty cursor values (high-water mark preserved through EOF) |
+| `Err() error` | Return the first iteration error (`Close()` does not clear it; close errors are returned by `Close()`) |
+| `Close() error` | Idempotently release backend resources and builder state (`io.Closer`); returns any close error on the first call |
 
 ### List QueryOptions
 
