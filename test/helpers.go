@@ -3,11 +3,31 @@ package test
 import (
 	"context"
 	"errors"
+	"iter"
 	"reflect"
 	"testing"
 
 	"github.com/fantasticbin/QueryBuilder/v2/core"
 )
+
+// TestEntity 单元测试共用的基础实体
+type TestEntity struct {
+	ID   uint32 `json:"id" bson:"id" gorm:"column:id"`
+	Name string `json:"name" bson:"name" gorm:"column:name"`
+	Age  int    `json:"age" bson:"age" gorm:"column:age"`
+}
+
+// CollectSeqErr 消费 iter.Seq2 并返回所有元素和首个错误，避免空迭代导致的静默 PASS
+func CollectSeqErr[R any](seq iter.Seq2[*R, error]) ([]*R, error) {
+	var items []*R
+	for item, err := range seq {
+		if err != nil {
+			return items, err
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
 
 // AssertNoError 在 err 不为 nil 时终止测试
 func AssertNoError(t testing.TB, err error) {
