@@ -1,32 +1,37 @@
 //go:build integration
 
-// GORM 后端专属 agg 集成测试（MySQL + PostgreSQL）。未设置 GORM_MYSQL_DSN / GORM_PG_DSN 时对应方言跳过。
+// GORM 聚合集成测试（MySQL + PostgreSQL，含通用套件 + GORM 后端特有能力）。
+// 未设置 GORM_MYSQL_DSN / GORM_PG_DSN 时对应方言跳过；已设置但建连/Ping 失败时直接 Fail。
 // 运行:
 //
-//	GORM_MYSQL_DSN='qb:qbpass@tcp(127.0.0.1:3306)/qbtest?charset=utf8mb4&parseTime=True&loc=UTC' \
-//	GORM_PG_DSN='host=127.0.0.1 user=box dbname=qbtest port=5432 sslmode=disable TimeZone=UTC' \
-//	go test -tags integration -race -v -run 'TestGormAgg' ./agg
+//	cd agg/gormintegration && GORM_MYSQL_DSN='...' GORM_PG_DSN='...' go test -tags integration -race -v ./...
 package gormintegration_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/fantasticbin/QueryBuilder/v2/agg"
 	"github.com/fantasticbin/QueryBuilder/v2/core"
+	qbtest "github.com/fantasticbin/QueryBuilder/v2/test"
+	aggtest "github.com/fantasticbin/QueryBuilder/v2/test/agg"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// gaDoc 为 agg 测试种子表模型
+const gormIOTimeout = 10 * time.Second
+
 type gaDoc struct {
 	ID         int       `gorm:"column:id;primaryKey;autoIncrement:false"`
 	Region     *string   `gorm:"column:region;size:16"`
@@ -40,14 +45,10 @@ type gaDoc struct {
 	SKU        string    `gorm:"column:sku;size:16"`
 }
 
-func (gaDoc) TableName() string { return "qb_agg_orders" }
-
 type gaCustomer struct {
 	CustomerID string `gorm:"column:customer_id;primaryKey;size:16"`
 	Tier       string `gorm:"column:tier;size:16"`
 }
-
-func (gaCustomer) TableName() string { return "qb_agg_customers" }
 
 type gaNull struct {
 	ID int      `gorm:"column:id;primaryKey;autoIncrement:false"`
@@ -55,21 +56,37 @@ type gaNull struct {
 	V  *float64 `gorm:"column:v"`
 }
 
-func (gaNull) TableName() string { return "qb_agg_nulls" }
-
 type gaMissing struct{ ID int }
 
 func (gaMissing) TableName() string { return "qb_agg_does_not_exist" }
 
 type gormAggEnv struct {
-	dialect string
-	db      *gorm.DB
-	data    *core.DBProxy
-	docs    []esAggDoc
+	dialect        string
+	dsn            string
+	db             *gorm.DB
+	data           *core.DBProxy
+	docs           []aggtest.AggDoc
+	ordersTable    string
+	customersTable string
+	nullsTable     string
 }
 
-func gaTier(c string) string {
-	if c <= "c03" {
+func (e *gormAggEnv) withTable(table string, extra ...func(*gorm.DB) *gorm.DB) agg.GormFilter {
+	return func(db *gorm.DB) *gorm.DB {
+		tx := db.Table(table)
+		for _, fn := range extra {
+			tx = fn(tx)
+		}
+		return tx
+	}
+}
+
+func (e *gormAggEnv) ordersFilter(extra ...func(*gorm.DB) *gorm.DB) agg.GormFilter {
+	return e.withTable(e.ordersTable, extra...)
+}
+
+func gaTier(customerID string) string {
+	if customerID <= "c03" {
 		return "gold"
 	}
 	return "basic"
@@ -77,18 +94,27 @@ func gaTier(c string) string {
 
 func openGormAggDB(t *testing.T, dialect, dsn string) *gorm.DB {
 	t.Helper()
-	var d gorm.Dialector
+	var dialector gorm.Dialector
 	if dialect == "mysql" {
-		d = mysql.Open(dsn)
+		dialector = mysql.Open(dsn)
 	} else {
-		d = postgres.Open(dsn)
+		dialector = postgres.Open(dsn)
 	}
-	db, err := gorm.Open(d, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	db, err := gorm.Open(dialector, &gorm.Config{Logger: logger.Discard})
 	if err != nil {
-		t.Fatalf("%s open: %v", dialect, err)
+		t.Fatalf("%s open failed: %v", dialect, err)
 	}
-	if sqlDB, err := db.DB(); err == nil {
-		sqlDB.SetMaxOpenConns(10) // 测试环境 mysqld max_connections=30
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("%s db handle failed: %v", dialect, err)
+	}
+	sqlDB.SetMaxOpenConns(10)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	pingCtx, cancel := context.WithTimeout(context.Background(), gormIOTimeout)
+	defer cancel()
+	if err := sqlDB.PingContext(pingCtx); err != nil {
+		t.Fatalf("%s ping failed: %v", dialect, err)
 	}
 	return db
 }
@@ -96,56 +122,97 @@ func openGormAggDB(t *testing.T, dialect, dsn string) *gorm.DB {
 func setupGormAgg(t *testing.T, dialect, dsn string) *gormAggEnv {
 	t.Helper()
 	db := openGormAggDB(t, dialect, dsn)
-	m := db.Migrator()
-	_ = m.DropTable(&gaDoc{}, &gaCustomer{}, &gaNull{})
-	if err := db.AutoMigrate(&gaDoc{}, &gaCustomer{}, &gaNull{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
+
+	ordersTable := qbtest.UniqueIntegrationName("qb_ord")
+	customersTable := qbtest.UniqueIntegrationName("qb_cus")
+	nullsTable := qbtest.UniqueIntegrationName("qb_nul")
+
+	// LIFO 清理顺序：先 Drop 隔离表，再由 openGormAggDB 的 Cleanup 关闭连接
 	t.Cleanup(func() {
-		_ = db.Migrator().DropTable(&gaDoc{}, &gaCustomer{}, &gaNull{})
-		if s, err := db.DB(); err == nil {
-			_ = s.Close()
-		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), gormIOTimeout)
+		defer cancel()
+		cdb := db.WithContext(cleanupCtx)
+		_ = cdb.Migrator().DropTable(ordersTable, customersTable, nullsTable)
 	})
-	docs := makeAggDocs()
+
+	qbtest.AssertNoError(t, db.Table(ordersTable).AutoMigrate(&gaDoc{}))
+	qbtest.AssertNoError(t, db.Table(customersTable).AutoMigrate(&gaCustomer{}))
+	qbtest.AssertNoError(t, db.Table(nullsTable).AutoMigrate(&gaNull{}))
+
+	docs := aggtest.MakeAggDocs()
 	rows := make([]gaDoc, 0, len(docs))
-	custs := map[string]bool{}
+	custs := make(map[string]struct{}, 8)
 	for _, d := range docs {
-		ts, _ := time.Parse(time.RFC3339, d.CreatedAt)
-		rows = append(rows, gaDoc{ID: d.ID, Region: d.Region, Channel: d.Channel, Status: d.Status, CustomerID: d.CustomerID,
-			Amount: d.Amount, Quantity: d.Quantity, CreatedAt: ts.UTC(), Bio: d.Bio, SKU: d.SKU})
-		custs[d.CustomerID] = true
+		ts, err := time.Parse(time.RFC3339, d.CreatedAt)
+		qbtest.AssertNoError(t, err)
+		rows = append(rows, gaDoc{
+			ID:         d.ID,
+			Region:     d.Region,
+			Channel:    d.Channel,
+			Status:     d.Status,
+			CustomerID: d.CustomerID,
+			Amount:     d.Amount,
+			Quantity:   d.Quantity,
+			CreatedAt:  ts.UTC(),
+			Bio:        d.Bio,
+			SKU:        d.SKU,
+		})
+		custs[d.CustomerID] = struct{}{}
 	}
-	if err := db.Create(&rows).Error; err != nil {
-		t.Fatalf("seed: %v", err)
-	}
+	qbtest.AssertNoError(t, db.Table(ordersTable).Create(&rows).Error)
 	for c := range custs {
-		if err := db.Create(&gaCustomer{CustomerID: c, Tier: gaTier(c)}).Error; err != nil {
-			t.Fatal(err)
-		}
+		qbtest.AssertNoError(t, db.Table(customersTable).Create(&gaCustomer{CustomerID: c, Tier: gaTier(c)}).Error)
 	}
-	f := func(v float64) *float64 { return &v }
-	nulls := []gaNull{{1, "a", f(1)}, {2, "a", f(1.0)}, {3, "a", nil}, {4, "a", nil}, {5, "b", nil}, {6, "b", nil}}
-	if err := db.Create(&nulls).Error; err != nil {
-		t.Fatal(err)
+	nullRows := []gaNull{
+		{1, "a", aggtest.PtrF64(1)},
+		{2, "a", aggtest.PtrF64(1.0)},
+		{3, "a", nil},
+		{4, "a", nil},
+		{5, "b", nil},
+		{6, "b", nil},
 	}
-	return &gormAggEnv{dialect: dialect, db: db, docs: docs, data: core.NewDBProxyWithAdapters(core.NewGormAdapter(db))}
+	qbtest.AssertNoError(t, db.Table(nullsTable).Create(&nullRows).Error)
+
+	return &gormAggEnv{
+		dialect:        dialect,
+		dsn:            dsn,
+		db:             db,
+		data:           core.NewDBProxyWithAdapters(core.NewGormAdapter(db)),
+		docs:           docs,
+		ordersTable:    ordersTable,
+		customersTable: customersTable,
+		nullsTable:     nullsTable,
+	}
 }
 
-func forEachGormDialect(t *testing.T, fn func(t *testing.T, env *gormAggEnv)) {
-	my, pg := os.Getenv("GORM_MYSQL_DSN"), os.Getenv("GORM_PG_DSN")
-	if my == "" && pg == "" {
-		t.Skip("GORM_MYSQL_DSN / GORM_PG_DSN unset")
+func withSessionTimeZoneDSN(dialect, dsn, tz string) string {
+	if dialect == "mysql" {
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		return dsn + sep + "time_zone=" + url.QueryEscape("'"+tz+"'")
 	}
-	for _, c := range []struct{ d, dsn string }{{"mysql", my}, {"postgres", pg}} {
-		c := c
-		t.Run(c.d, func(t *testing.T) {
-			if c.dsn == "" {
-				t.Skipf("%s DSN unset", c.d)
-			}
-			fn(t, setupGormAgg(t, c.d, c.dsn))
-		})
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		if parsed, err := url.Parse(dsn); err == nil {
+			q := parsed.Query()
+			q.Set("TimeZone", tz)
+			parsed.RawQuery = q.Encode()
+			return parsed.String()
+		}
 	}
+	parts := strings.Fields(dsn)
+	replaced := false
+	for i, part := range parts {
+		if strings.HasPrefix(strings.ToLower(part), "timezone=") {
+			parts[i] = "TimeZone=" + tz
+			replaced = true
+		}
+	}
+	if !replaced {
+		parts = append(parts, "TimeZone="+tz)
+	}
+	return strings.Join(parts, " ")
 }
 
 type gRegionRow struct {
@@ -217,58 +284,92 @@ func gBucket(ts time.Time, loc *time.Location, iv agg.TimeInterval) string {
 }
 
 func TestGormAggIntegration(t *testing.T) {
-	forEachGormDialect(t, runGormAggSpecific)
+	my, pg := os.Getenv("GORM_MYSQL_DSN"), os.Getenv("GORM_PG_DSN")
+	if my == "" && pg == "" {
+		t.Skip("GORM_MYSQL_DSN / GORM_PG_DSN not set, skipping gorm agg integration tests")
+	}
+
+	for _, dc := range []struct{ dialect, dsn string }{{"mysql", my}, {"postgres", pg}} {
+		t.Run(dc.dialect, func(t *testing.T) {
+			if dc.dsn == "" {
+				t.Skipf("%s DSN not set", dc.dialect)
+			}
+			env := setupGormAgg(t, dc.dialect, dc.dsn)
+			runGormDialectSuite(t, env)
+		})
+	}
 }
 
-func runGormAggSpecific(t *testing.T, env *gormAggEnv) {
-	ctx := context.Background()
+func runGormDialectSuite(t *testing.T, env *gormAggEnv) {
 	all := env.docs
-	q := "`"
-	if env.dialect == "postgres" {
-		q = `"`
+	byRegion := aggtest.GroupDocs(all, "region")
+	nb := func(extra ...func(*gorm.DB) *gorm.DB) agg.Builder[gRegionRow] {
+		return agg.NewGormBuilder[gaDoc, gRegionRow](env.data).SetFilter(env.ordersFilter(extra...))
 	}
-	nb := func() agg.Builder[gRegionRow] { return agg.NewGormBuilder[gaDoc, gRegionRow](env.data) }
-	byRegion := mgGroupDocsCompat(all)
 
-	t.Run("Explain/SQL_quoting_case_distinct_notnull", func(t *testing.T) {
-		s, err := nb().GroupBy("region", "region").Count("total").CountDistinct("customer_id", "cust").
-			SumIf("amount", "paid_sum", "status = ?", "paid").SumDistinctIf("amount", "paid_sd", "status = ?", "paid").
-			Having("total > ?", 1).OrderByDesc("total").SetStart(1).SetLimit(2).Explain(ctx)
-		if err != nil {
-			t.Fatal(err)
+	t.Run("Generic", func(t *testing.T) {
+		qtyAvgTol := 1e-9
+		if env.dialect == "mysql" {
+			qtyAvgTol = 1e-4 // MySQL AVG(INT) 返回 DECIMAL，小数位受 div_precision_increment=4 限制
 		}
-		t.Logf("%s explain: %s", env.dialect, s)
-		for _, frag := range []string{
-			"COUNT(DISTINCT " + q + "customer_id" + q + ")",
-			"CASE WHEN " + q + "status" + q + " = ", " THEN " + q + "amount" + q + " ELSE 0 END",
-			"SUM(DISTINCT CASE WHEN", q + "region" + q + " IS NOT NULL", "GROUP BY " + q + "region" + q,
-			"HAVING COUNT(*) > ", "ORDER BY " + q + "total" + q + " DESC", "LIMIT ", "OFFSET ",
-			`plan: {"flags":`, "args: [paid, paid, 1, 2, 1]",
-		} {
-			if !strings.Contains(s, frag) {
-				t.Errorf("explain missing %q", frag)
-			}
-		}
+		aggtest.RunGenericSuite(t, aggtest.SuiteConfig{
+			Docs: all,
+			NewRowBuilder: func() agg.Builder[aggtest.GenericRow] {
+				return agg.NewGormBuilder[gaDoc, aggtest.GenericRow](env.data).SetFilter(env.ordersFilter())
+			},
+			NewNoMatchRowBuilder: func() agg.Builder[aggtest.GenericRow] {
+				return agg.NewGormBuilder[gaDoc, aggtest.GenericRow](env.data).
+					SetFilter(env.ordersFilter(func(db *gorm.DB) *gorm.DB { return db.Where("status = ?", "nope") }))
+			},
+			NewAllNullRowBuilder: func() agg.Builder[aggtest.GenericRow] {
+				return agg.NewGormBuilder[gaDoc, aggtest.GenericRow](env.data).
+					SetFilter(env.ordersFilter(func(db *gorm.DB) *gorm.DB { return db.Where("id IN ?", []int{9, 18, 27, 36}) }))
+			},
+			NewScalarBuilder: func() agg.Builder[aggtest.GenericScalar] {
+				return agg.NewGormBuilder[gaDoc, aggtest.GenericScalar](env.data).SetFilter(env.ordersFilter())
+			},
+			NewNoMatchScalar: func() agg.Builder[aggtest.GenericScalar] {
+				return agg.NewGormBuilder[gaDoc, aggtest.GenericScalar](env.data).
+					SetFilter(env.ordersFilter(func(db *gorm.DB) *gorm.DB { return db.Where("status = ?", "nope") }))
+			},
+			NewMapBuilder: func() agg.Builder[map[string]any] {
+				return agg.NewGormBuilder[gaDoc, map[string]any](env.data).SetFilter(env.ordersFilter())
+			},
+			NewIntRowBuilder: func() agg.Builder[aggtest.IntDecodeRow] {
+				return agg.NewGormBuilder[gaDoc, aggtest.IntDecodeRow](env.data).SetFilter(env.ordersFilter())
+			},
+			CloneRowBuilder: func(b agg.Builder[aggtest.GenericRow]) agg.Builder[aggtest.GenericRow] {
+				return b.(*agg.GormBuilder[gaDoc, aggtest.GenericRow]).Clone()
+			},
+			GtDateValue:          time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC),
+			QtyAvgTol:            qtyAvgTol,
+			ExpectNonexistentErr: true,
+			CheckMapRow: func(t *testing.T, rows []*map[string]any, docs []aggtest.AggDoc) {
+				t.Helper()
+				if _, ok := (*rows[0])["day"].(time.Time); !ok {
+					t.Fatalf("expected time.Time date bucket in map row, got %T", (*rows[0])["day"])
+				}
+				var sumTotal int64
+				for _, r := range rows {
+					n, err := strconv.ParseInt(fmt.Sprint((*r)["total"]), 10, 64)
+					qbtest.AssertNoError(t, err)
+					sumTotal += n
+				}
+				if want := int64(len(aggtest.DocsWithRegion(docs))); sumTotal != want {
+					t.Fatalf("map rows total=%d want=%d", sumTotal, want)
+				}
+			},
+		})
 	})
 
-	t.Run("Explain/scalar_no_group_no_order_limit", func(t *testing.T) {
-		s, err := nb().Count("total").SetLimit(5).SetStart(2).Explain(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(s, "LIMIT") || strings.Contains(s, "GROUP BY") || strings.Contains(s, "ORDER BY") {
-			t.Fatalf("scalar should not page/group: %s", s)
-		}
-	})
-
-	t.Run("SetFilter/where_scopes", func(t *testing.T) {
+	t.Run("GormSpecific/SetFilter_where_scopes", func(t *testing.T) {
+		t.Parallel()
 		paidScope := func(db *gorm.DB) *gorm.DB { return db.Where("status = ?", "paid") }
-		res, err := agg.NewGormBuilder[gaDoc, gRegionRow](env.data).SetFilter(func(db *gorm.DB) *gorm.DB {
+		res, err := nb(func(db *gorm.DB) *gorm.DB {
 			return db.Scopes(paidScope).Where("quantity >= ?", 3)
-		}).GroupBy("region", "region").Count("total").SetNeedTotal(true).Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
+		}).GroupBy("region", "region").Count("total").SetNeedTotal(true).Query(t.Context())
+		qbtest.AssertNoError(t, err)
+
 		exp := map[string]int64{}
 		for _, d := range all {
 			if d.Status == "paid" && d.Quantity >= 3 && d.Region != nil {
@@ -276,87 +377,68 @@ func runGormAggSpecific(t *testing.T, env *gormAggEnv) {
 			}
 		}
 		if len(res.Rows) != len(exp) || res.Total != int64(len(exp)) {
-			t.Fatalf("rows=%d total=%d want %d", len(res.Rows), res.Total, len(exp))
+			t.Fatalf("rows=%d total=%d want=%d", len(res.Rows), res.Total, len(exp))
 		}
 		for _, r := range res.Rows {
 			if r.Total != exp[r.Region] {
-				t.Fatalf("%s %d/%d", r.Region, r.Total, exp[r.Region])
+				t.Fatalf("%s total=%d want=%d", r.Region, r.Total, exp[r.Region])
 			}
 		}
 	})
 
-	t.Run("SetFilter_join_group_by_joined_column", func(t *testing.T) {
-		res, err := agg.NewGormBuilder[gaDoc, gRegionRow](env.data).SetFilter(func(db *gorm.DB) *gorm.DB {
-			return db.Joins("JOIN qb_agg_customers c ON c.customer_id = qb_agg_orders.customer_id").Where("qb_agg_orders.status = ?", "paid")
-		}).GroupBy("c.tier", "tier").Count("total").SumIf("qb_agg_orders.amount", "paid_sum", "c.tier = ?", "gold").
-			CountDistinct("qb_agg_orders.customer_id", "cust").SetNeedTotal(true).Query(ctx)
-		if err != nil {
-			t.Fatal(err)
+	t.Run("GormSpecific/SetFilter_join_group_by_joined_column", func(t *testing.T) {
+		t.Parallel()
+		ot, ct := env.ordersTable, env.customersTable
+		res, err := nb(func(db *gorm.DB) *gorm.DB {
+			return db.Joins(fmt.Sprintf("JOIN %s c ON c.customer_id = %s.customer_id", ct, ot)).
+				Where(ot+".status = ?", "paid")
+		}).GroupBy("c.tier", "tier").
+			Count("total").
+			SumIf(ot+".amount", "paid_sum", "c.tier = ?", "gold").
+			CountDistinct(ot+".customer_id", "cust").
+			SetNeedTotal(true).Query(t.Context())
+		qbtest.AssertNoError(t, err)
+
+		type tierExp struct {
+			n int64
+			s float64
 		}
-		type e struct {
-			n, cust int64
-			s       float64
-		}
-		exp := map[string]*e{}
-		cs := map[string]map[string]bool{}
+		exp := map[string]*tierExp{}
+		cs := map[string]map[string]struct{}{}
 		for _, d := range all {
 			if d.Status != "paid" {
 				continue
 			}
 			tr := gaTier(d.CustomerID)
 			if exp[tr] == nil {
-				exp[tr], cs[tr] = &e{}, map[string]bool{}
+				exp[tr], cs[tr] = &tierExp{}, map[string]struct{}{}
 			}
 			exp[tr].n++
-			cs[tr][d.CustomerID] = true
+			cs[tr][d.CustomerID] = struct{}{}
 			if tr == "gold" && d.Amount != nil {
 				exp[tr].s += *d.Amount
 			}
 		}
 		if len(res.Rows) != len(exp) || res.Total != int64(len(exp)) {
-			t.Fatalf("rows=%+v", res.Rows)
+			t.Fatalf("rows=%+v want=%d", res.Rows, len(exp))
 		}
 		for _, r := range res.Rows {
 			x := exp[r.Tier]
 			if x == nil || r.Total != x.n || r.Cust != int64(len(cs[r.Tier])) {
-				t.Fatalf("tier %s %+v", r.Tier, r)
+				t.Fatalf("tier %s got %+v", r.Tier, r)
 			}
-			ptrAlmostEqual(t, r.Paid, x.s, 1e-6, r.Tier+".sumIf")
+			aggtest.PtrAlmostEqual(t, r.Paid, x.s, 1e-6, r.Tier+".sumIf")
 		}
 	})
 
-	t.Run("Distinct/exact_count_and_sum", func(t *testing.T) {
-		res, err := nb().GroupBy("region", "region").CountDistinct("customer_id", "cust").SumDistinct("quantity", "qty_d").
-			CountDistinctIf("customer_id", "paid_cd", "status = ?", "paid").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(res.Rows) != 3 {
-			t.Fatalf("rows=%d", len(res.Rows))
-		}
-		for _, r := range res.Rows {
-			docs := byRegion[r.Region]
-			qs := map[int]bool{}
-			pc := map[string]bool{}
-			for _, d := range docs {
-				qs[d.Quantity] = true
-				if d.Status == "paid" {
-					pc[d.CustomerID] = true
-				}
-			}
-			var qd float64
-			for v := range qs {
-				qd += float64(v)
-			}
-			if r.Cust != int64(uniqueCustomers(docs)) || r.PaidCustD != int64(len(pc)) {
-				t.Fatalf("%s cust=%d/%d paidcd=%d/%d", r.Region, r.Cust, uniqueCustomers(docs), r.PaidCustD, len(pc))
-			}
-			ptrAlmostEqual(t, r.QtyD, qd, 0, r.Region+".qty_distinct")
-		}
-	})
+	t.Run("GormSpecific/Distinct_and_conditional_CASE_WHEN_semantics", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
 
-	t.Run("Conditional/CASE_WHEN_ELSE0_and_empty_semantics", func(t *testing.T) {
 		res, err := nb().GroupBy("region", "region").
+			CountDistinct("customer_id", "cust").
+			SumDistinct("quantity", "qty_d").
+			CountDistinctIf("customer_id", "paid_cd", "status = ?", "paid").
 			SumIf("amount", "paid_sum", "status = ?", "paid").
 			SumDistinctIf("amount", "paid_sd", "status = ?", "paid").
 			CountIf("paid_cnt", "status = ?", "paid").
@@ -365,191 +447,213 @@ func runGormAggSpecific(t *testing.T, env *gormAggEnv) {
 			SumDistinctIf("amount", "none_sd", "status = ?", "nope").
 			AvgIf("amount", "none_avg", "status = ?", "nope").
 			CountIf("none_cnt", "status = ?", "nope").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
+		qbtest.AssertNoError(t, err)
+		if len(res.Rows) != 3 {
+			t.Fatalf("rows=%d want 3", len(res.Rows))
 		}
 		for _, r := range res.Rows {
 			docs := byRegion[r.Region]
-			paid := filterDocs(docs, func(d esAggDoc) bool { return d.Status == "paid" })
-			q3 := filterDocs(docs, func(d esAggDoc) bool { return d.Quantity >= 3 })
-			ptrAlmostEqual(t, r.Paid, sumF(amounts(paid)), 1e-6, r.Region+".sumIf")
-			ptrAlmostEqual(t, r.PaidD, uniqueAmounts(paid), 1e-6, r.Region+".sumDistinctIf")
-			ptrAlmostEqual(t, r.AvgIf, sumF(amounts(q3))/float64(len(amounts(q3))), 1e-6, r.Region+".avgIf")
-			if r.PaidCnt != int64(len(paid)) {
-				t.Fatalf("countIf %d", r.PaidCnt)
+			paid := aggtest.FilterDocs(docs, func(d aggtest.AggDoc) bool { return d.Status == "paid" })
+			q3 := aggtest.FilterDocs(docs, func(d aggtest.AggDoc) bool { return d.Quantity >= 3 })
+			qs := map[int]struct{}{}
+			for _, d := range docs {
+				qs[d.Quantity] = struct{}{}
 			}
-			// PR #14: SumIf 有行但无匹配 → 0 (ELSE 0)；SumDistinctIf → nil；AvgIf → nil；CountIf → 0
+			var qd float64
+			for v := range qs {
+				qd += float64(v)
+			}
+			if r.Cust != int64(aggtest.UniqueCustomers(docs)) || r.PaidCustD != int64(aggtest.UniqueCustomers(paid)) || r.PaidCnt != int64(len(paid)) {
+				t.Fatalf("%s distinct/count mismatch: %+v", r.Region, r)
+			}
+			aggtest.PtrAlmostEqual(t, r.QtyD, qd, 0, r.Region+".qty_d")
+			aggtest.PtrAlmostEqual(t, r.Paid, aggtest.SumFloat64(aggtest.Amounts(paid)), 1e-6, r.Region+".paid_sum")
+			aggtest.PtrAlmostEqual(t, r.PaidD, aggtest.UniqueAmounts(paid), 1e-6, r.Region+".paid_sd")
+			aggtest.PtrAlmostEqual(t, r.AvgIf, aggtest.SumFloat64(aggtest.Amounts(q3))/float64(len(aggtest.Amounts(q3))), 1e-6, r.Region+".avg_if")
 			if r.None == nil || *r.None != 0 || r.NoneD != nil || r.NoneAvg != nil || r.NoneCnt != 0 {
-				t.Fatalf("%s none-match: sum=%v sd=%v avg=%v cnt=%d", r.Region, r.None, r.NoneD, r.NoneAvg, r.NoneCnt)
+				t.Fatalf("%s none-match semantics violated: %+v", r.Region, r)
 			}
+		}
+
+		// 标量日期边界
+		type dateBounds struct {
+			DMin *time.Time `gorm:"column:date_min"`
+			DMax *time.Time `gorm:"column:date_max"`
+		}
+		dres, err := agg.NewGormBuilder[gaDoc, dateBounds](env.data).SetFilter(env.ordersFilter()).
+			Min("created_at", "date_min").Max("created_at", "date_max").Query(ctx)
+		qbtest.AssertNoError(t, err)
+		base := aggtest.SeedBaseTime()
+		if dres.Rows[0].DMin == nil || !dres.Rows[0].DMin.Equal(base) || dres.Rows[0].DMax == nil || !dres.Rows[0].DMax.Equal(base.AddDate(0, 0, 9)) {
+			t.Fatalf("scalar date bounds = %v / %v", dres.Rows[0].DMin, dres.Rows[0].DMax)
 		}
 	})
 
-	// 日期分组：期望值在 Go 端按时区换算
-	dateCases := []struct {
-		name string
-		iv   agg.TimeInterval
-		tz   string
-	}{
-		{"day_UTC", agg.TimeIntervalDay, ""},
-		{"day_Kiritimati", agg.TimeIntervalDay, "Pacific/Kiritimati"},
-		{"day_LA", agg.TimeIntervalDay, "America/Los_Angeles"},
-		{"hour_Kolkata", agg.TimeIntervalHour, "Asia/Kolkata"},
-		{"week_UTC", agg.TimeIntervalWeek, ""},
-		{"week_Shanghai", agg.TimeIntervalWeek, "Asia/Shanghai"},
-		{"month_UTC", agg.TimeIntervalMonth, ""},
-		{"quarter_UTC", agg.TimeIntervalQuarter, ""},
-		{"quarter_LA", agg.TimeIntervalQuarter, "America/Los_Angeles"},
-		{"year_Tokyo", agg.TimeIntervalYear, "Asia/Tokyo"},
-	}
-	for _, dc := range dateCases {
-		dc := dc
-		t.Run("DateGroup/"+dc.name, func(t *testing.T) {
-			b := agg.NewGormBuilder[gaDoc, gDayRow](env.data)
-			var bb agg.Builder[gDayRow]
-			if dc.tz == "" {
-				bb = b.GroupByDate("created_at", "day", dc.iv)
-			} else {
-				bb = b.GroupByDateWithTimeZone("created_at", "day", dc.iv, dc.tz)
-			}
-			res, err := bb.Count("total").SetNeedTotal(true).Query(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			loc := time.UTC
-			if dc.tz != "" {
-				loc, _ = time.LoadLocation(dc.tz)
-			}
-			exp := map[string]int64{}
-			for _, d := range all {
-				ts, _ := time.Parse(time.RFC3339, d.CreatedAt)
-				exp[gBucket(ts, loc, dc.iv)]++
-			}
-			got := map[string]int64{}
-			var types []string
-			for _, r := range res.Rows {
-				got[gNormDay(r.Day)] += r.Total
-				types = append(types, fmt.Sprintf("%T", r.Day))
-			}
-			keys := func(m map[string]int64) string {
-				out := []string{}
-				for k, v := range m {
-					out = append(out, fmt.Sprintf("%s=%d", k, v))
+	t.Run("GormSpecific/DateGroup", func(t *testing.T) {
+		t.Parallel()
+		dateCases := []struct {
+			name string
+			iv   agg.TimeInterval
+			tz   string
+		}{
+			{"day_UTC", agg.TimeIntervalDay, ""},
+			{"day_Kiritimati", agg.TimeIntervalDay, "Pacific/Kiritimati"},
+			{"day_LA", agg.TimeIntervalDay, "America/Los_Angeles"},
+			{"hour_Kolkata", agg.TimeIntervalHour, "Asia/Kolkata"},
+			{"week_UTC", agg.TimeIntervalWeek, ""},
+			{"week_Shanghai", agg.TimeIntervalWeek, "Asia/Shanghai"},
+			{"month_UTC", agg.TimeIntervalMonth, ""},
+			{"quarter_UTC", agg.TimeIntervalQuarter, ""},
+			{"quarter_LA", agg.TimeIntervalQuarter, "America/Los_Angeles"},
+			{"year_Tokyo", agg.TimeIntervalYear, "Asia/Tokyo"},
+		}
+		for _, dc := range dateCases {
+			t.Run(dc.name, func(t *testing.T) {
+				t.Parallel()
+				b := agg.NewGormBuilder[gaDoc, gDayRow](env.data).SetFilter(env.ordersFilter())
+				var bb agg.Builder[gDayRow]
+				if dc.tz == "" {
+					bb = b.GroupByDate("created_at", "day", dc.iv)
+				} else {
+					bb = b.GroupByDateWithTimeZone("created_at", "day", dc.iv, dc.tz)
 				}
-				sort.Strings(out)
-				return strings.Join(out, ",")
-			}
-			if keys(got) != keys(exp) || res.Total != int64(len(exp)) {
-				t.Fatalf("%s buckets\n got=%s (total=%d types=%v)\nwant=%s", env.dialect, keys(got), res.Total, types[:1], keys(exp))
-			}
-			// 默认按分组键升序
-			for i := 1; i < len(res.Rows); i++ {
-				if gNormDay(res.Rows[i-1].Day) > gNormDay(res.Rows[i].Day) {
-					t.Fatalf("not ascending")
+				res, err := bb.Count("total").SetNeedTotal(true).Query(t.Context())
+				qbtest.AssertNoError(t, err)
+
+				loc := time.UTC
+				if dc.tz != "" {
+					loc, err = time.LoadLocation(dc.tz)
+					qbtest.AssertNoError(t, err)
+				}
+				exp := map[string]int64{}
+				for _, d := range all {
+					ts, err := time.Parse(time.RFC3339, d.CreatedAt)
+					qbtest.AssertNoError(t, err)
+					exp[gBucket(ts, loc, dc.iv)]++
+				}
+				got := map[string]int64{}
+				for _, r := range res.Rows {
+					got[gNormDay(r.Day)] += r.Total
+				}
+				formatMap := func(m map[string]int64) string {
+					out := make([]string, 0, len(m))
+					for k, v := range m {
+						out = append(out, fmt.Sprintf("%s=%d", k, v))
+					}
+					sort.Strings(out)
+					return strings.Join(out, ",")
+				}
+				if formatMap(got) != formatMap(exp) || res.Total != int64(len(exp)) {
+					t.Fatalf("%s buckets\n got=%s (total=%d)\nwant=%s (total=%d)", env.dialect, formatMap(got), res.Total, formatMap(exp), len(exp))
+				}
+				for i := 1; i < len(res.Rows); i++ {
+					if gNormDay(res.Rows[i-1].Day) > gNormDay(res.Rows[i].Day) {
+						t.Fatal("date buckets not ascending")
+					}
+				}
+			})
+		}
+
+		t.Run("decode_into_time_Time_all_intervals", func(t *testing.T) {
+			t.Parallel()
+			loc, err := time.LoadLocation("Asia/Shanghai")
+			qbtest.AssertNoError(t, err)
+			for _, iv := range []agg.TimeInterval{
+				agg.TimeIntervalMinute, agg.TimeIntervalHour, agg.TimeIntervalDay,
+				agg.TimeIntervalWeek, agg.TimeIntervalMonth, agg.TimeIntervalQuarter, agg.TimeIntervalYear,
+			} {
+				res, err := agg.NewGormBuilder[gaDoc, gDayTimeRow](env.data).SetFilter(env.ordersFilter()).
+					GroupByDateWithTimeZone("created_at", "day", iv, "Asia/Shanghai").Count("total").SetLimit(1000).Query(t.Context())
+				qbtest.AssertNoError(t, err)
+				want := map[string]int64{}
+				for _, d := range all {
+					ts, err := time.Parse(time.RFC3339, d.CreatedAt)
+					qbtest.AssertNoError(t, err)
+					want[gBucket(ts, loc, iv)]++
+				}
+				got := map[string]int64{}
+				for _, r := range res.Rows {
+					got[r.Day.Format("2006-01-02 15:04:05")] = r.Total
+				}
+				if fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Errorf("%s interval %s buckets\n got=%v\nwant=%v", env.dialect, iv, got, want)
 				}
 			}
 		})
-	}
 
-	t.Run("DateGroup/decode_into_time.Time_all_intervals", func(t *testing.T) {
-		loc, _ := time.LoadLocation("Asia/Shanghai")
-		for _, iv := range []agg.TimeInterval{agg.TimeIntervalMinute, agg.TimeIntervalHour, agg.TimeIntervalDay, agg.TimeIntervalWeek, agg.TimeIntervalMonth, agg.TimeIntervalQuarter, agg.TimeIntervalYear} {
-			res, err := agg.NewGormBuilder[gaDoc, gDayTimeRow](env.data).
-				GroupByDateWithTimeZone("created_at", "day", iv, "Asia/Shanghai").Count("total").SetLimit(1000).Query(ctx)
-			if err != nil {
-				t.Errorf("%s interval %s → time.Time decode failed: %v", env.dialect, iv, err)
-				continue
+		t.Run("iso_week_year_boundary", func(t *testing.T) {
+			t.Parallel()
+			type gaWeek struct {
+				ID        int       `gorm:"column:id;primaryKey;autoIncrement:false"`
+				CreatedAt time.Time `gorm:"column:created_at"`
+			}
+			weeksTable := qbtest.UniqueIntegrationName("qb_wk")
+			t.Cleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), gormIOTimeout)
+				defer cancel()
+				_ = env.db.WithContext(cleanupCtx).Migrator().DropTable(weeksTable)
+			})
+			qbtest.AssertNoError(t, env.db.Table(weeksTable).AutoMigrate(&gaWeek{}))
+
+			cases := map[string]string{
+				"2025-12-28 12:00:00": "2025-12-22 00:00:00",
+				"2025-12-29 00:00:00": "2025-12-29 00:00:00",
+				"2026-01-01 08:00:00": "2025-12-29 00:00:00",
+				"2026-01-04 23:59:59": "2025-12-29 00:00:00",
+				"2026-01-05 00:00:00": "2026-01-05 00:00:00",
+				"2020-12-31 10:00:00": "2020-12-28 00:00:00",
+				"2021-01-03 10:00:00": "2020-12-28 00:00:00",
 			}
 			want := map[string]int64{}
-			for _, d := range env.docs {
-				ts, _ := time.Parse(time.RFC3339, d.CreatedAt)
-				want[gBucket(ts, loc, iv)]++
+			id := 0
+			for in, bucket := range cases {
+				id++
+				ts, err := time.Parse("2006-01-02 15:04:05", in)
+				qbtest.AssertNoError(t, err)
+				qbtest.AssertNoError(t, env.db.Table(weeksTable).Create(&gaWeek{ID: id, CreatedAt: ts}).Error)
+				want[bucket]++
 			}
+			res, err := agg.NewGormBuilder[gaDoc, gDayTimeRow](env.data).
+				SetFilter(env.withTable(weeksTable)).
+				GroupByDate("created_at", "day", agg.TimeIntervalWeek).Count("total").Query(t.Context())
+			qbtest.AssertNoError(t, err)
 			got := map[string]int64{}
 			for _, r := range res.Rows {
 				got[r.Day.Format("2006-01-02 15:04:05")] = r.Total
 			}
 			if fmt.Sprint(got) != fmt.Sprint(want) {
-				t.Errorf("%s interval %s buckets\n got=%v\nwant=%v", env.dialect, iv, got, want)
+				t.Fatalf("%s ISO week buckets\n got=%v\nwant=%v", env.dialect, got, want)
 			}
-		}
+		})
+
+		t.Run("session_time_zone_independence", func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			dsnNY := withSessionTimeZoneDSN(env.dialect, env.dsn, "America/New_York")
+			dbNY := openGormAggDB(t, env.dialect, dsnNY)
+			proxyNY := core.NewDBProxyWithAdapters(core.NewGormAdapter(dbNY))
+
+			run := func(p *core.DBProxy) []string {
+				res, err := agg.NewGormBuilder[gaDoc, gDayRow](p).SetFilter(env.ordersFilter()).
+					GroupByDateWithTimeZone("created_at", "day", agg.TimeIntervalHour, "Asia/Shanghai").
+					Count("total").Query(ctx)
+				qbtest.AssertNoError(t, err)
+				if len(res.Rows) == 0 {
+					t.Fatal("expected non-empty hour buckets")
+				}
+				out := make([]string, len(res.Rows))
+				for i, r := range res.Rows {
+					out[i] = gNormDay(r.Day)
+				}
+				return out
+			}
+			qbtest.AssertStringSliceEqual(t, run(proxyNY), run(env.data))
+		})
 	})
 
-	t.Run("DateGroup/iso_week_year_boundary", func(t *testing.T) {
-		// 与 PostgreSQL DATE_TRUNC('week') 对齐：ISO 周一开始，跨年周归属上一年的周一
-		cases := map[string]string{
-			"2025-12-28 12:00:00": "2025-12-22 00:00:00", // 周日
-			"2025-12-29 00:00:00": "2025-12-29 00:00:00", // 周一
-			"2026-01-01 08:00:00": "2025-12-29 00:00:00", // 周四，ISO 2026-W01
-			"2026-01-04 23:59:59": "2025-12-29 00:00:00", // 周日
-			"2026-01-05 00:00:00": "2026-01-05 00:00:00", // 周一
-			"2020-12-31 10:00:00": "2020-12-28 00:00:00", // ISO 2020-W53
-			"2021-01-03 10:00:00": "2020-12-28 00:00:00",
-		}
-		type gaWeek struct {
-			ID        int       `gorm:"column:id;primaryKey"`
-			CreatedAt time.Time `gorm:"column:created_at"`
-		}
-		if err := env.db.Migrator().DropTable("qb_agg_weeks"); err != nil {
-			t.Fatal(err)
-		}
-		if err := env.db.Table("qb_agg_weeks").AutoMigrate(&gaWeek{}); err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = env.db.Migrator().DropTable("qb_agg_weeks") }()
-		want := map[string]int64{}
-		id := 0
-		for in, bucket := range cases {
-			id++
-			ts, _ := time.Parse("2006-01-02 15:04:05", in)
-			if err := env.db.Table("qb_agg_weeks").Create(&gaWeek{ID: id, CreatedAt: ts}).Error; err != nil {
-				t.Fatal(err)
-			}
-			want[bucket]++
-		}
-		res, err := agg.NewGormBuilder[gaDoc, gDayTimeRow](env.data).
-			SetFilter(func(db *gorm.DB) *gorm.DB { return db.Table("qb_agg_weeks") }).
-			GroupByDate("created_at", "day", agg.TimeIntervalWeek).Count("total").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := map[string]int64{}
-		for _, r := range res.Rows {
-			got[r.Day.Format("2006-01-02 15:04:05")] = r.Total
-		}
-		if fmt.Sprint(got) != fmt.Sprint(want) {
-			t.Errorf("%s ISO week buckets\n got=%v\nwant=%v", env.dialect, got, want)
-		}
-	})
-
-	t.Run("DateGroup/session_time_zone_independence", func(t *testing.T) {
-		// 同一数据，用不同会话时区（MySQL time_zone / PG TimeZone）跑 day@Asia/Shanghai，结果应一致
-		var dsn string
-		if env.dialect == "mysql" {
-			dsn = os.Getenv("GORM_MYSQL_DSN") + "&time_zone=%27America%2FNew_York%27"
-		} else {
-			dsn = strings.Replace(os.Getenv("GORM_PG_DSN"), "TimeZone=UTC", "TimeZone=America/New_York", 1)
-		}
-		db2 := openGormAggDB(t, env.dialect, dsn)
-		defer func() { s, _ := db2.DB(); _ = s.Close() }()
-		run := func(p *core.DBProxy) string {
-			res, err := agg.NewGormBuilder[gaDoc, gDayRow](p).GroupByDateWithTimeZone("created_at", "day", agg.TimeIntervalHour, "Asia/Shanghai").Count("total").Query(ctx)
-			if err != nil {
-				return "ERR " + err.Error()
-			}
-			out := []string{}
-			for _, r := range res.Rows {
-				out = append(out, gNormDay(r.Day))
-			}
-			return strings.Join(out, ",")
-		}
-		a, b := run(env.data), run(core.NewDBProxyWithAdapters(core.NewGormAdapter(db2)))
-		if a != b {
-			t.Errorf("%s session tz changes buckets:\n UTC session=%s\n NY  session=%s", env.dialect, a, b)
-		}
-	})
-
-	t.Run("Null/vs_empty_sums_PR14", func(t *testing.T) {
+	t.Run("GormSpecific/Null_vs_empty_sums_and_scalar_map", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
 		type nr struct {
 			G      string   `gorm:"column:g"`
 			N      int64    `gorm:"column:n"`
@@ -562,164 +666,106 @@ func runGormAggSpecific(t *testing.T, env *gormAggEnv) {
 			Exists int64    `gorm:"column:exists"`
 			SI     *float64 `gorm:"column:si"`
 		}
-		nbn := func() agg.Builder[nr] { return agg.NewGormBuilder[gaNull, nr](env.data) }
-		res, err := nbn().GroupBy("g", "g").Count("n").Sum("v", "s").Avg("v", "a").Max("v", "mx").SumDistinct("v", "sd").
-			CountDistinct("v", "cd").CountIf("nulls", "v IS NULL", nil).CountIf("exists", "v EXISTS", nil).
-			SumIf("v", "si", "g = ?", "zzz").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
+		nullBuilder := func(extra ...func(*gorm.DB) *gorm.DB) agg.Builder[nr] {
+			return agg.NewGormBuilder[gaNull, nr](env.data).SetFilter(env.withTable(env.nullsTable, extra...))
 		}
+		res, err := nullBuilder().GroupBy("g", "g").Count("n").Sum("v", "s").Avg("v", "a").Max("v", "mx").
+			SumDistinct("v", "sd").CountDistinct("v", "cd").
+			CountIf("nulls", "v IS NULL", nil).CountIf("exists", "v EXISTS", nil).
+			SumIf("v", "si", "g = ?", "zzz").Query(ctx)
+		qbtest.AssertNoError(t, err)
 		if len(res.Rows) != 2 {
-			t.Fatalf("rows=%d", len(res.Rows))
+			t.Fatalf("rows=%d want 2", len(res.Rows))
 		}
 		a, b := res.Rows[0], res.Rows[1]
-		f := func(p *float64) string {
-			if p == nil {
-				return "nil"
-			}
-			return fmt.Sprint(*p)
+		if a.N != 4 || a.CD != 1 || a.Nulls != 2 || a.Exists != 2 || *a.S != 2 || *a.A != 1 || *a.SD != 1 || *a.SI != 0 {
+			t.Fatalf("group a wrong: %+v", *a)
 		}
-		t.Logf("%s a: n=%d s=%s a=%s mx=%s sd=%s cd=%d nulls=%d exists=%d si=%s", env.dialect, a.N, f(a.S), f(a.A), f(a.Mx), f(a.SD), a.CD, a.Nulls, a.Exists, f(a.SI))
-		t.Logf("%s b: n=%d s=%s a=%s mx=%s sd=%s cd=%d nulls=%d exists=%d si=%s", env.dialect, b.N, f(b.S), f(b.A), f(b.Mx), f(b.SD), b.CD, b.Nulls, b.Exists, f(b.SI))
-		if a.N != 4 || f(a.S) != "2" || f(a.A) != "1" || f(a.SD) != "1" || a.CD != 1 || a.Nulls != 2 || a.Exists != 2 || f(a.SI) != "0" {
-			t.Fatalf("group a wrong")
+		if b.N != 2 || b.S != nil || b.A != nil || b.Mx != nil || b.SD != nil || b.CD != 0 || b.Nulls != 2 || b.Exists != 0 || *b.SI != 0 {
+			t.Fatalf("group b (all NULL) wrong: %+v", *b)
 		}
-		// PR #14: GORM SUM 全 NULL → nil；SumDistinct → nil；SumIf 有行无匹配 → 0
-		if b.N != 2 || b.S != nil || b.A != nil || b.Mx != nil || b.SD != nil || b.CD != 0 || b.Nulls != 2 || b.Exists != 0 || f(b.SI) != "0" {
-			t.Fatalf("group b (all NULL) wrong")
-		}
-		// 无分组 + 无匹配行 → SUM nil、SumIf nil（无行，ELSE 0 不生效）
-		res2, err := agg.NewGormBuilder[gaNull, nr](env.data).SetFilter(func(db *gorm.DB) *gorm.DB { return db.Where("g = ?", "none") }).
-			Count("n").Sum("v", "s").SumDistinct("v", "sd").SumIf("v", "si", "g = ?", "a").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := res2.Rows[0]
-		t.Logf("%s no-match scalar: n=%d s=%s sd=%s si=%s Total=%d", env.dialect, r.N, f(r.S), f(r.SD), f(r.SI), res2.Total)
-		if r.N != 0 || r.S != nil || r.SD != nil || r.SI != nil || res2.Total != 1 {
-			t.Fatalf("no-match scalar wrong")
-		}
-		// 有行但全 NULL 的标量
-		res3, err := agg.NewGormBuilder[gaNull, nr](env.data).SetFilter(func(db *gorm.DB) *gorm.DB { return db.Where("g = ?", "b") }).
-			Sum("v", "s").SumIf("v", "si", "g = ?", "b").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Logf("%s all-null scalar: s=%s si(match, all NULL, ELSE 0 not hit)=%s", env.dialect, f(res3.Rows[0].S), f(res3.Rows[0].SI))
-		if res3.Rows[0].S != nil {
-			t.Fatalf("all-null scalar sum should be nil")
-		}
-	})
 
-	t.Run("Scalar_no_data_map", func(t *testing.T) {
-		res, err := agg.NewGormBuilder[gaDoc, map[string]any](env.data).
-			SetFilter(func(db *gorm.DB) *gorm.DB { return db.Where("status = ?", "nope") }).
-			Count("total").Sum("amount", "s").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
+		// 标量无匹配行：SUM nil、SumIf nil
+		res2, err := nullBuilder(func(db *gorm.DB) *gorm.DB { return db.Where("g = ?", "none") }).
+			Count("n").Sum("v", "s").SumDistinct("v", "sd").SumIf("v", "si", "g = ?", "a").Query(ctx)
+		qbtest.AssertNoError(t, err)
+		if r := res2.Rows[0]; r.N != 0 || r.S != nil || r.SD != nil || r.SI != nil || res2.Total != 1 {
+			t.Fatalf("no-match scalar wrong: %+v", *r)
 		}
-		m := *res.Rows[0]
-		t.Logf("%s no-match scalar map=%#v nil=%v", env.dialect, m, m == nil)
-		if m == nil {
-			t.Fatalf("scalar no-data map must be initialized")
+
+		// 标量无匹配 map 补行：非 nil 可写 map
+		mres, err := agg.NewGormBuilder[gaDoc, map[string]any](env.data).
+			SetFilter(env.ordersFilter(func(db *gorm.DB) *gorm.DB { return db.Where("status = ?", "nope") })).
+			Count("total").Sum("amount", "s").Query(ctx)
+		qbtest.AssertNoError(t, err)
+		m := *mres.Rows[0]
+		if m == nil || fmt.Sprint(m["total"]) != "0" || m["s"] != nil {
+			t.Fatalf("unexpected no-match scalar map: %#v", m)
 		}
 		m["writable"] = true
-		if fmt.Sprint(m["total"]) != "0" || m["s"] != nil {
-			t.Fatalf("unexpected map %v", m)
-		}
-		// 分组+无数据：Rows 为空切片
-		res2, err := agg.NewGormBuilder[gaDoc, map[string]any](env.data).
-			SetFilter(func(db *gorm.DB) *gorm.DB { return db.Where("status = ?", "nope") }).
-			GroupBy("region", "region").Count("total").Query(ctx)
-		if err != nil || len(res2.Rows) != 0 || res2.Total != 0 {
-			t.Fatalf("grouped empty: %v %d %d", err, len(res2.Rows), res2.Total)
-		}
 	})
 
-	t.Run("Alias/reserved_words_and_case", func(t *testing.T) {
+	t.Run("GormSpecific/Alias_reserved_words_and_TotalLimit", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+
 		type rr struct {
 			Group  string   `gorm:"column:group"`
 			Order  int64    `gorm:"column:order"`
 			Select *float64 `gorm:"column:select"`
 			Mixed  int64    `gorm:"column:MixedCase"`
 		}
-		res, err := agg.NewGormBuilder[gaDoc, rr](env.data).GroupBy("region", "group").Count("order").
-			Sum("amount", "select").CountIf("MixedCase", "status = ?", "paid").
+		res, err := agg.NewGormBuilder[gaDoc, rr](env.data).SetFilter(env.ordersFilter()).
+			GroupBy("region", "group").Count("order").Sum("amount", "select").
+			CountIf("MixedCase", "status = ?", "paid").
 			Having("order > ?", 10).OrderByDesc("select").SetNeedTotal(true).Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantN := 0
-		for _, d := range byRegion {
-			if ggCompute(d).total > 10 {
-				wantN++
-			}
-		}
-		if len(res.Rows) != wantN || res.Total != int64(wantN) {
-			t.Fatalf("rows=%d total=%d want %d", len(res.Rows), res.Total, wantN)
-		}
+		qbtest.AssertNoError(t, err)
 		for i, r := range res.Rows {
-			e := ggCompute(byRegion[r.Group])
-			if r.Order != e.total || r.Mixed != e.paidCnt {
-				t.Fatalf("%+v", r)
+			e := aggtest.ComputeAgg(byRegion[r.Group])
+			if r.Order != e.Total || r.Mixed != e.PaidCnt {
+				t.Fatalf("reserved alias row wrong: %+v", r)
 			}
-			ptrAlmostEqual(t, r.Select, e.sum, 1e-6, "select")
+			aggtest.PtrAlmostEqual(t, r.Select, e.Sum, 1e-6, "select")
 			if i > 0 && *res.Rows[i-1].Select < *r.Select {
-				t.Fatal("order desc by reserved alias")
+				t.Fatal("order desc by reserved alias violated")
 			}
 		}
-	})
 
-	t.Run("TotalLimit_caps_total", func(t *testing.T) {
-		res, err := nb().GroupBy("region", "region").GroupBy("channel", "channel").Count("total").
+		tlRes, err := nb().GroupBy("region", "region").GroupBy("channel", "channel").Count("total").
 			SetLimit(2).SetTotalLimit(4).SetNeedTotal(true).Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(res.Rows) != 2 || res.Total != 4 {
-			t.Fatalf("rows=%d total=%d", len(res.Rows), res.Total)
+		qbtest.AssertNoError(t, err)
+		if len(tlRes.Rows) != 2 || tlRes.Total != 4 {
+			t.Fatalf("TotalLimit=4 got rows=%d total=%d", len(tlRes.Rows), tlRes.Total)
 		}
 	})
 
-	t.Run("Err/data_not_configured", func(t *testing.T) {
-		_, err := agg.NewGormBuilder[gaDoc, gRegionRow](core.NewDBProxyWithAdapters()).Count("total").Query(ctx)
-		if !errors.Is(err, core.ErrDataNotConfigured) {
-			t.Fatalf("got %v", err)
-		}
-		_, err = agg.NewGormBuilder[gaDoc, gRegionRow](core.NewDBProxyWithAdapters()).Count("total").Explain(ctx)
-		if !errors.Is(err, core.ErrDataNotConfigured) {
-			t.Fatalf("explain got %v", err)
-		}
-	})
+	t.Run("GormSpecific/Runtime_and_context_errors", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
 
-	t.Run("Err/table_missing_bad_sql", func(t *testing.T) {
+		type badRow struct {
+			Total time.Time `gorm:"column:total"`
+		}
+		if _, err := agg.NewGormBuilder[gaDoc, badRow](env.data).SetFilter(env.ordersFilter()).Count("total").Query(ctx); err == nil {
+			t.Fatal("expected scan error decoding integer into time.Time")
+		}
+
 		_, err := agg.NewGormBuilder[gaMissing, gRegionRow](env.data).Count("total").Query(ctx)
 		if err == nil || !strings.Contains(err.Error(), "executing gorm aggregate query") {
-			t.Fatalf("missing table: %v", err)
+			t.Fatalf("expected missing table error, got %v", err)
 		}
-		t.Logf("%s missing table: %v", env.dialect, err)
-		_, err = nb().GroupBy("region", "region").Count("total").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = agg.NewGormBuilder[gaDoc, gRegionRow](env.data).SetFilter(func(db *gorm.DB) *gorm.DB { return db.Where("nonsense (((") }).
+
+		_, err = nb(func(db *gorm.DB) *gorm.DB { return db.Where("nonsense (((") }).
 			GroupBy("region", "region").Count("total").SetNeedTotal(true).Query(ctx)
 		if err == nil || !(strings.Contains(err.Error(), "executing gorm aggregate query") || strings.Contains(err.Error(), "counting gorm aggregate groups")) {
-			t.Fatalf("bad sql: %v", err)
+			t.Fatalf("expected syntax error, got %v", err)
 		}
-		t.Logf("%s bad sql: %v", env.dialect, err)
-		var unmapped struct{}
-		_ = unmapped
-	})
 
-	t.Run("Err/context_canceled_and_deadline", func(t *testing.T) {
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
-		_, err := nb().GroupBy("region", "region").Count("total").Query(cctx)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled: %v", err)
-		}
-		// 只让 1 行 sleep：MySQL 客户端取消后服务端语句仍会逐行执行完（go-sql-driver 不发 KILL QUERY）
+		_, err = nb().GroupBy("region", "region").Count("total").Query(cctx)
+		qbtest.AssertErrorIs(t, err, context.Canceled)
+
 		sleep := "id = 1 AND SLEEP(2) = 0"
 		if env.dialect == "postgres" {
 			sleep = "id = 1 AND pg_sleep(2) IS NOT NULL"
@@ -727,29 +773,12 @@ func runGormAggSpecific(t *testing.T, env *gormAggEnv) {
 		dctx, cancel2 := context.WithTimeout(ctx, 300*time.Millisecond)
 		defer cancel2()
 		start := time.Now()
-		_, err = agg.NewGormBuilder[gaDoc, gRegionRow](env.data).SetFilter(func(db *gorm.DB) *gorm.DB { return db.Where(sleep) }).
-			Count("total").Query(dctx)
-		t.Logf("%s deadline after %v: %v", env.dialect, time.Since(start).Round(time.Millisecond), err)
+		_, err = nb(func(db *gorm.DB) *gorm.DB { return db.Where(sleep) }).Count("total").Query(dctx)
 		if err == nil || time.Since(start) > 1500*time.Millisecond {
-			t.Fatalf("deadline not honored: %v", err)
+			t.Fatalf("deadline not honored (elapsed=%v): %v", time.Since(start), err)
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Logf("note: driver error does not wrap context.DeadlineExceeded")
-		}
-	})
-
-	t.Run("Order_by_distinct_and_cond_metric", func(t *testing.T) {
-		res, err := nb().GroupBy("region", "region").CountDistinct("customer_id", "cust").SumIf("amount", "paid_sum", "status = ?", "paid").
-			OrderByDesc("paid_sum").Query(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := 1; i < len(res.Rows); i++ {
-			if *res.Rows[i-1].Paid < *res.Rows[i].Paid {
-				t.Fatal("not desc")
-			}
+			t.Logf("%s driver returned non-wrapped deadline error: %v", env.dialect, err)
 		}
 	})
 }
-
-func mgGroupDocsCompat(docs []esAggDoc) map[string][]esAggDoc { return ggGroupDocs(docs, "region") }
